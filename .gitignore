@@ -1,9 +1,11 @@
 # Local settings (contains the OpenCode API key)
 settings.json
 
-# Generated data: run history and downloaded images / videos
+# Generated data: run history, video library and downloaded images / videos
 runs/
 output/
+library.json
+library.tmp
 
 # Product photos (local input data)
 products/*
@@ -17,3 +19,17 @@ __pycache__/
 *.log
 .DS_Store
 Thumbs.db
+
+# Database: users, sessions, products, tasks, video library, error reports
+autovideo.db
+autovideo.db-wal
+autovideo.db-shm
+# Older file-based data (imported into autovideo.db once, kept as backup)
+auth.db
+auth.db-journal
+
+# Video posters (first frames, regenerated when missing)
+cache/
+
+# Error reports (per day / per code version)
+logs/

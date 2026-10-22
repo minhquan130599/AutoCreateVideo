@@ -1,3 +1,10 @@
+"""Production engine: every "Bắt đầu" creates a task; any number of tasks run side by side.
+
+All tasks share one pool of Muse accounts. Each account runs at most
+`account_max_chats` chats at once (over every task), so several people can start
+tasks without overloading one account; a job waits until an account is free.
+Tasks are saved in autovideo.db (tasks table) and kept as history.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -10,14 +17,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .config import OUTPUT_DIR, RUNS_DIR
-from .images import list_images, shrink_copy
+from .config import OUTPUT_DIR, load_settings
+from .db import Database, task_summary, write_task
+from .images import shrink_copy
+from .library import Library
+from .products import ProductStore
+from .versions import code_versions
 from .muse_flow import (
     MuseClient,
     MuseConnection,
     expected_keys,
     image_key,
     key_order,
+    mp4_complete,
     mp4_duration,
     send_and_collect_images,
     send_and_collect_videos,
@@ -26,6 +38,7 @@ from .muse_flow import (
 from .videoscript import extract_variants, generate_scripts
 
 FINAL_VARIANT = {"done", "failed", "stopped"}
+SAVE_DELAY = 1.0  # seconds: progress of a running task is written at most this often
 
 
 def now() -> str:
@@ -62,6 +75,40 @@ def fill_suffix(template: str, scene_count: int, duration: int) -> str:
                      .replace("{duration}", str(duration)))
 
 
+VARIANT_HEAVY_FIELDS = ("image_prompt", "video_prompt", "muse_reply", "logs")
+
+
+def slim_run(run: dict[str, Any]) -> dict[str, Any]:
+    """Copy of a task without the per-video prompts / Muse replies / logs."""
+    products = []
+    for product in run.get("products", []):
+        variants = [
+            {**{k: v for k, v in variant.items() if k not in VARIANT_HEAVY_FIELDS},
+             "logs_count": len(variant.get("logs") or [])}
+            for variant in product.get("variants", [])
+        ]
+        products.append({**{k: v for k, v in product.items() if k != "logs"}, "variants": variants})
+    return {**{k: v for k, v in run.items() if k != "settings"}, "products": products}
+
+
+def interrupt(run: dict[str, Any], reason: str) -> bool:
+    """Mark everything still in flight as stopped; True when something changed."""
+    changed = False
+    for product in run.get("products", []):
+        if product.get("stage") in ("script_queued", "script"):
+            product.update(stage="failed", message=reason)
+            changed = True
+        for variant in product.get("variants", []):
+            if variant.get("stage") not in FINAL_VARIANT:
+                variant.update(stage="stopped", message=reason)
+                changed = True
+    if run.get("status") == "running":
+        run["status"] = "stopped"
+        run.setdefault("finished_at", now())
+        changed = True
+    return changed
+
+
 # ---------------------------------------------------------------- accounts
 
 def load_accounts(accounts_dir: Path) -> list[dict[str, Any]]:
@@ -88,67 +135,76 @@ def load_accounts(accounts_dir: Path) -> list[dict[str, Any]]:
     return accounts
 
 
-def list_products(products_dir: Path) -> list[dict[str, Any]]:
-    if not products_dir.is_dir():
-        return []
-    products = []
-    for folder in sorted(p for p in products_dir.iterdir() if p.is_dir()):
-        images = list_images(folder)
-        products.append({
-            "name": folder.name,
-            "image_count": len(images),
-            "thumb": f"/api/products/{folder.name}/thumb" if images else None,
-        })
-    return products
+class AccountPool:
+    """Muse chats in use per account, shared by every task."""
 
-
-# ---------------------------------------------------------------- engine
-
-class Engine:
     def __init__(self) -> None:
-        self.run: dict[str, Any] | None = None
+        self.busy: dict[str, int] = {}
+        self._changed = asyncio.Condition()
+
+    async def acquire(self) -> dict[str, Any]:
+        async with self._changed:
+            while True:
+                settings = load_settings()
+                accounts = [a for a in load_accounts(Path(settings["muse_accounts_dir"])) if a["usable"]]
+                if not accounts:
+                    raise RuntimeError("Không có tài khoản Muse sẵn sàng (đăng nhập trong MuseAI-API)")
+                limit = settings["account_max_chats"]
+                free = [a for a in accounts if self.busy.get(a["id"], 0) < limit]
+                if free:
+                    # The least busy account first, so work spreads over all accounts.
+                    account = min(free, key=lambda a: self.busy.get(a["id"], 0))
+                    self.busy[account["id"]] = self.busy.get(account["id"], 0) + 1
+                    return account
+                try:
+                    # Also re-checks now and then: accounts may be added / logged in meanwhile.
+                    await asyncio.wait_for(self._changed.wait(), 30)
+                except asyncio.TimeoutError:
+                    pass
+
+    async def release(self, account_id: str) -> None:
+        async with self._changed:
+            self.busy[account_id] = max(0, self.busy.get(account_id, 0) - 1)
+            self._changed.notify_all()
+
+    def usage(self) -> dict[str, int]:
+        return {k: v for k, v in self.busy.items() if v}
+
+
+# ---------------------------------------------------------------- one task
+
+class TaskRunner:
+    def __init__(self, manager: "TaskManager", run: dict[str, Any]) -> None:
+        self.manager = manager
+        self.run = run
         self.settings: dict[str, Any] = {}
         self.workers: list[dict[str, Any]] = []
         self._task: asyncio.Task | None = None
         self._queue: asyncio.Queue | None = None
-        RUNS_DIR.mkdir(parents=True, exist_ok=True)
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        self._load_last_run()
+        self._dirty = False
+        self._flush_handle: asyncio.TimerHandle | None = None
 
-    # ---- persistence
-    def _run_path(self) -> Path:
-        return RUNS_DIR / f"{self.run['id']}.json"
-
+    # ---- persistence (debounced: a running task changes many times a second)
     def save(self) -> None:
-        if not self.run:
-            return
-        temp = self._run_path().with_suffix(".tmp")
-        temp.write_text(json.dumps(self.run, ensure_ascii=False, indent=1), encoding="utf-8")
-        temp.replace(self._run_path())
-
-    def _load_last_run(self) -> None:
-        files = sorted(RUNS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
-        if not files:
+        self._dirty = True
+        if self._flush_handle is not None:
             return
         try:
-            self.run = json.loads(files[-1].read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.flush()
             return
-        # Anything that was in flight when the server stopped is interrupted.
-        changed = False
-        for product in self.run["products"]:
-            if product["stage"] in ("script_queued", "script"):
-                product.update(stage="failed", message="Bị gián đoạn khi tắt server")
-                changed = True
-            for variant in product["variants"]:
-                if variant["stage"] not in FINAL_VARIANT:
-                    variant.update(stage="stopped", message="Bị gián đoạn khi tắt server")
-                    changed = True
-        if self.run.get("status") == "running":
-            self.run["status"] = "stopped"
-            changed = True
-        if changed:
-            self.save()
+        self._flush_handle = loop.call_later(SAVE_DELAY, self.flush)
+
+    def flush(self) -> None:
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+        if not self._dirty:
+            return
+        self._dirty = False
+        with self.manager.database.connect() as db:
+            write_task(db, self.run)
 
     # ---- state helpers
     @property
@@ -162,102 +218,44 @@ class Engine:
         item["updated_at"] = now()
         self.save()
 
-    def snapshot(self) -> dict[str, Any]:
-        return {
-            "running": self.running,
-            "run": self.run,
-            "workers": self.workers,
+    def start(self, settings: dict[str, Any]) -> None:
+        self.settings = dict(settings)
+        # What produced this task's videos: code versions + generation mode (for error reports).
+        self.run["versions"] = code_versions()
+        self.run["mode"] = {
+            "skip_images": settings["skip_images"],
+            "muse_mode": settings["vs_muse_mode"],
+            "duration": settings["vs_video_duration"],
+            "scenes": settings["vs_num_scenes"],
+            "model": settings["vs_model"],
         }
-
-    # ---- control
-    def start(self, settings: dict[str, Any], product_names: list[str]) -> dict[str, Any]:
-        if self.running:
-            raise RuntimeError("Đang có phiên chạy, hãy dừng trước khi bắt đầu phiên mới")
-        products_dir = Path(settings["products_dir"])
-        available = {p["name"] for p in list_products(products_dir) if p["image_count"]}
-        names = [name for name in product_names if name in available]
-        if not names:
-            raise ValueError("Không có sản phẩm hợp lệ (thư mục phải có ảnh)")
-        run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.run = {
-            "id": run_id,
-            "created_at": now(),
-            "status": "running",
-            "products": [
-                {
-                    "id": uuid.uuid4().hex[:10],
-                    "name": name,
-                    "stage": "script_queued",
-                    "message": "Chờ tạo kịch bản",
-                    "variants": [],
-                    "logs": [],
-                }
-                for name in names
-            ],
-        }
-        self.save()
-        self._launch(settings)
-        return self.snapshot()
-
-    def retry(self, settings: dict[str, Any]) -> dict[str, Any]:
-        if self.running:
-            raise RuntimeError("Phiên đang chạy")
-        if not self.run:
-            raise ValueError("Chưa có phiên nào để chạy lại")
-        count = 0
-        for product in self.run["products"]:
-            if not product["variants"]:
-                if product["stage"] != "done":
-                    product.update(stage="script_queued", message="Chờ tạo lại kịch bản")
-                    count += 1
-                continue
-            for variant in product["variants"]:
-                if variant["stage"] in ("failed", "stopped"):
-                    variant.update(stage="queued", message="Chờ chạy lại", error=None)
-                    count += 1
-        if not count:
-            raise ValueError("Không có mục lỗi / bị dừng để chạy lại")
+        self.run["settings"] = {k: v for k, v in settings.items() if k != "vs_api_key"}
         self.run["status"] = "running"
+        self.run.pop("finished_at", None)
         self.save()
-        self._launch(settings)
-        return self.snapshot()
+        self._task = asyncio.create_task(self._run_all(), name=f"autovideo-task-{self.run['id']}")
 
     async def stop(self) -> None:
-        if self._task is not None:
+        if self._task is not None and not self._task.done():
             self._task.cancel()
             try:
                 await self._task
             except (asyncio.CancelledError, Exception):
                 pass
 
-    def _launch(self, settings: dict[str, Any]) -> None:
-        self.settings = dict(settings)
-        self._task = asyncio.create_task(self._run_all(), name="autovideo-run")
-
     # ---- pipeline
     async def _run_all(self) -> None:
         settings = self.settings
         run = self.run
-        accounts = [a for a in load_accounts(Path(settings["muse_accounts_dir"])) if a["usable"]]
         self._queue = asyncio.Queue()
-        threads = settings["threads"]
-        self.workers = []
-        if accounts:
-            # Thread i -> account i % N: 3 threads on 2 accounts puts two
-            # independent chats (connections) on the first account.
-            for i in range(threads):
-                account = accounts[i % len(accounts)]
-                self.workers.append({
-                    "id": i + 1,
-                    "account_id": account["id"],
-                    "account_label": account["label"],
-                    "state_dir": account["state_dir"],
-                    "status": "idle",
-                    "current": None,
-                    "done": 0,
-                    "failed": 0,
-                })
+        self.workers = [
+            {"id": i + 1, "status": "idle", "current": None, "account_label": None, "done": 0, "failed": 0}
+            for i in range(settings["threads"])
+        ]
+        cancelled = False
+        workers: list[asyncio.Task] = []
         try:
+            accounts = [a for a in load_accounts(Path(settings["muse_accounts_dir"])) if a["usable"]]
             if not accounts:
                 reason = "Không có tài khoản Muse sẵn sàng (đăng nhập trong MuseAI-API)"
                 for product in run["products"]:
@@ -276,21 +274,25 @@ class Engine:
                 self._queue.put_nowait(None)
             await asyncio.gather(*workers)
         except asyncio.CancelledError:
-            for product in run["products"]:
-                if product["stage"] in ("script_queued", "script"):
-                    product.update(stage="failed", message="Đã dừng")
-                for variant in product["variants"]:
-                    if variant["stage"] not in FINAL_VARIANT:
-                        variant.update(stage="stopped", message="Đã dừng")
+            cancelled = True
+            interrupt(run, "Đã dừng")
             raise
         finally:
+            # Stopped while scripts were still being written: the Muse workers are
+            # not part of that gather and must be stopped too.
+            for task in workers:
+                task.cancel()
+            if workers:
+                await asyncio.gather(*workers, return_exceptions=True)
             for worker in self.workers:
                 worker.update(status="stopped", current=None)
             for product in run["products"]:
                 self._refresh_product(product)
-            run["status"] = "finished"
+            run["status"] = "stopped" if cancelled else "finished"
             run["finished_at"] = now()
-            self.save()
+            self._dirty = True
+            self.flush()
+            self.manager._finished(self)
 
     def _refresh_product(self, product: dict[str, Any]) -> None:
         variants = product["variants"]
@@ -321,8 +323,7 @@ class Engine:
 
     async def _generate_scripts(self, product: dict[str, Any]) -> None:
         settings = self.settings
-        folder = Path(settings["products_dir"]) / product["name"]
-        images = list_images(folder)[: settings["vs_max_product_images"]]
+        images = self.manager.products.image_paths(product["name"])[: settings["vs_max_product_images"]]
         product["stage"] = "script"
         product["started_at"] = now()
         self.log(product, f"Gọi VideoScript với {len(images)} ảnh sản phẩm")
@@ -352,6 +353,7 @@ class Engine:
         # Which images the Muse prompt was written for (see _produce_variant).
         product["image_source"] = "product" if settings["skip_images"] else "scenes"
         product["product_name"] = (result.get("data") or {}).get("product_analysis", {}).get("product_name")
+        self.manager.products.fill_display_name(product["name"], product["product_name"])
         for item in variants:
             vdir = out_dir / f"v{item['index']}"
             vdir.mkdir(parents=True, exist_ok=True)
@@ -363,6 +365,8 @@ class Engine:
                 "index": item["index"],
                 "title": item["title"],
                 "concept": item["concept"],
+                "caption": item["caption"],
+                "hashtags": item["hashtags"],
                 "image_target": item["image_target"],
                 "image_prompt": item["image_prompt"],
                 "video_prompt": item["video_prompt"],
@@ -381,34 +385,40 @@ class Engine:
         self.log(product, f"Đã tạo {len(variants)} kịch bản")
 
     async def _worker(self, worker: dict[str, Any]) -> None:
-        connection = MuseConnection(Path(worker["state_dir"]))
-        try:
-            while True:
-                job = await self._queue.get()
-                if job is None:
-                    break
-                product, variant = job
-                worker.update(status="busy", current=f"{product['name']} · KB{variant['index']}")
-                try:
-                    await self._produce_with_retry(connection, worker, product, variant)
-                    worker["done"] += 1
-                except asyncio.CancelledError:
-                    variant.update(stage="stopped", message="Đã dừng")
-                    raise
-                except Exception as exc:
-                    worker["failed"] += 1
-                    variant["stage"] = "failed"
-                    variant["error"] = str(exc)
-                    variant["finished_at"] = now()
-                    self.log(variant, f"Lỗi: {exc}")
-                    # The Muse connection may be broken; reconnect for the next job.
+        pool = self.manager.pool
+        while True:
+            job = await self._queue.get()
+            if job is None:
+                break
+            product, variant = job
+            worker.update(status="waiting", current=f"{product['name']} · KB{variant['index']}", account_label=None)
+            variant["message"] = "Chờ tài khoản Muse rảnh"
+            account = None
+            connection = None
+            try:
+                account = await pool.acquire()
+                worker.update(status="busy", account_label=account["label"])
+                # One fresh connection (and chat) per video on the account it got.
+                connection = MuseConnection(Path(account["state_dir"]))
+                await self._produce_with_retry(connection, worker, product, variant)
+                worker["done"] += 1
+            except asyncio.CancelledError:
+                variant.update(stage="stopped", message="Đã dừng")
+                raise
+            except Exception as exc:
+                worker["failed"] += 1
+                variant["stage"] = "failed"
+                variant["error"] = str(exc)
+                variant["finished_at"] = now()
+                self.log(variant, f"Lỗi: {exc}")
+            finally:
+                if connection is not None:
                     await connection.reset()
-                finally:
-                    worker.update(status="idle", current=None)
-                    self._refresh_product(product)
-                    self.save()
-        finally:
-            await connection.reset()
+                if account is not None:
+                    await pool.release(account["id"])
+                worker.update(status="idle", current=None)
+                self._refresh_product(product)
+                self.save()
 
     async def _produce_with_retry(
         self,
@@ -494,15 +504,20 @@ class Engine:
         variant["stage"] = "done"
         variant["finished_at"] = now()
         self.log(variant, f"Hoàn tất: {len(finals)} video hoàn chỉnh")
+        self.manager.library.add_from_variant(self.run, product, variant)
 
     @staticmethod
     async def _download(connection: MuseConnection, kind: str, ref: Any, path: Path) -> Path:
-        """Download through the current connection, reconnecting once if it broke."""
+        """Download through the current connection, reconnecting once if it broke.
+        A video that arrives cut short (no `moov` index: it never plays) counts as a failed download."""
         for attempt in range(2):
             try:
                 client = await connection.get()
                 fetch = client.download_video if kind == "video" else client.download_image
-                return await asyncio.wait_for(fetch(ref, path), 300)
+                saved = await asyncio.wait_for(fetch(ref, path), 300)
+                if kind == "video" and not mp4_complete(Path(saved)):
+                    raise RuntimeError(f"video tải về bị thiếu dữ liệu ({Path(saved).stat().st_size // 1024} KB)")
+                return saved
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -706,11 +721,11 @@ class Engine:
 
     def _product_refs(self, product: dict[str, Any], refs_dir: Path) -> list[Path]:
         """First N product photos, shrunk, as Muse reference images."""
-        folder = Path(self.settings["products_dir"]) / product["name"]
+        photos = self.manager.products.image_paths(product["name"])
         shutil.rmtree(refs_dir, ignore_errors=True)
         return [
             shrink_copy(path, refs_dir / f"ref_{i + 1:02d}.jpg", max_dim=1600)
-            for i, path in enumerate(list_images(folder)[: self.settings["muse_max_input_images"]])
+            for i, path in enumerate(photos[: self.settings["muse_max_input_images"]])
         ]
 
     @staticmethod
@@ -720,7 +735,199 @@ class Engine:
             return sorted(saved, key=lambda item: key_order(item["key"]))
         return list(saved)
 
+
+
+# ---------------------------------------------------------------- all tasks
+
+class TaskManager:
+    def __init__(self, database: Database | None = None, products: ProductStore | None = None,
+                 library: Library | None = None) -> None:
+        self.database = database or Database()
+        self.products = products or ProductStore(self.database)
+        self.library = library or Library(self.database)
+        self.pool = AccountPool()
+        self.runners: dict[str, TaskRunner] = {}
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        self._mark_interrupted()
+        self.library.backfill_from_tasks(self._load_all())
+        self._fill_display_names()
+
+    def _fill_display_names(self) -> None:
+        """Once: products made before the database get the name VideoScript read off their packaging."""
+        if self.database.meta("display_names_filled"):
+            return
+        self.products.sync()
+        with self.database.connect() as db:
+            rows = db.execute("SELECT product, product_name FROM videos WHERE removed = 0 AND product_name != product "
+                              "AND product_name IS NOT NULL ORDER BY created_at").fetchall()
+        for row in rows:
+            self.products.fill_display_name(row["product"], row["product_name"])
+        self.database.set_meta("display_names_filled", now())
+
+    # ---- persistence
+    def _load(self, task_id: str) -> dict[str, Any] | None:
+        with self.database.connect() as db:
+            row = db.execute("SELECT data, created_by FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        run = json.loads(row["data"])
+        run["created_by"] = row["created_by"]
+        return run
+
+    def _load_all(self) -> list[dict[str, Any]]:
+        with self.database.connect() as db:
+            rows = db.execute("SELECT data FROM tasks").fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def _mark_interrupted(self) -> None:
+        """Tasks that were running when the server stopped."""
+        with self.database.connect() as db:
+            ids = [row[0] for row in db.execute("SELECT id FROM tasks WHERE status = 'running'")]
+        for task_id in ids:
+            run = self._load(task_id)
+            if run is None:
+                continue
+            interrupt(run, "Bị gián đoạn khi tắt server")
+            run["status"] = "stopped"
+            with self.database.connect() as db:
+                write_task(db, run)
+
+    def _finished(self, runner: TaskRunner) -> None:
+        if self.runners.get(runner.run["id"]) is runner:
+            del self.runners[runner.run["id"]]
+
+    # ---- queries
+    def list_tasks(self, limit: int = 30, offset: int = 0) -> dict[str, Any]:
+        with self.database.connect() as db:
+            total = db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            rows = db.execute(
+                "SELECT id, created_at, created_by, status, finished_at, products, summary FROM tasks "
+                "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+        tasks = []
+        for row in rows:
+            item = dict(row)
+            item["summary"] = json.loads(item["summary"] or "{}")
+            item["products"] = [p for p in (item["products"] or "").split(",") if p]
+            runner = self.runners.get(row["id"])
+            item["running"] = bool(runner and runner.running)
+            if item["running"]:
+                item["summary"] = task_summary(runner.run)  # fresher than the saved copy
+                item["status"] = "running"
+            tasks.append(item)
+        return {
+            "tasks": tasks,
+            "total": total,
+            "running": sum(r.running for r in self.runners.values()),
+            "account_usage": self.pool.usage(),
+        }
+
+    def get_task(self, task_id: str) -> dict[str, Any]:
+        runner = self.runners.get(task_id)
+        if runner is not None:
+            return {"run": runner.run, "workers": runner.workers, "running": runner.running}
+        run = self._load(task_id)
+        if run is None:
+            raise KeyError(task_id)
+        return {"run": run, "workers": [], "running": False}
+
+    def get_task_slim(self, task_id: str) -> dict[str, Any]:
+        """The task for the dashboard's periodic refresh: without prompts and logs, which
+        make up >90% of its size (a 72-video task: 1.7 MB -> ~130 KB). Those are fetched
+        per video with get_variant when "Prompt & nhật ký" is opened."""
+        task = self.get_task(task_id)
+        return {**task, "run": slim_run(task["run"])}
+
+    def get_variant(self, task_id: str, variant_id: str) -> dict[str, Any]:
+        run = self.get_task(task_id)["run"]
+        for product in run["products"]:
+            for variant in product["variants"]:
+                if variant["id"] == variant_id:
+                    return {k: variant.get(k) for k in VARIANT_HEAVY_FIELDS}
+        raise KeyError(variant_id)
+
+    # ---- control
+    def _new_id(self) -> str:
+        base = datetime.now().strftime("%Y%m%d-%H%M%S")
+        task_id, counter = base, 2
+        with self.database.connect() as db:
+            while task_id in self.runners or db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() \
+                    or (OUTPUT_DIR / task_id).exists():
+                task_id = f"{base}-{counter}"
+                counter += 1
+        return task_id
+
+    def create(self, settings: dict[str, Any], product_names: list[str], user: str | None) -> dict[str, Any]:
+        available = {p["name"] for p in self.products.list() if p["image_count"]}
+        names = [name for name in product_names if name in available]
+        if not names:
+            raise ValueError("Không có sản phẩm hợp lệ (sản phẩm phải có ảnh)")
+        run = {
+            "id": self._new_id(),
+            "created_at": now(),
+            "created_by": user,
+            "status": "running",
+            "products": [
+                {
+                    "id": uuid.uuid4().hex[:10],
+                    "name": name,
+                    "stage": "script_queued",
+                    "message": "Chờ tạo kịch bản",
+                    "variants": [],
+                    "logs": [],
+                }
+                for name in names
+            ],
+        }
+        runner = TaskRunner(self, run)
+        self.runners[run["id"]] = runner
+        runner.start(settings)
+        return self.get_task(run["id"])
+
+    def retry(self, task_id: str, settings: dict[str, Any]) -> dict[str, Any]:
+        runner = self.runners.get(task_id)
+        if runner is not None and runner.running:
+            raise RuntimeError("Task đang chạy")
+        run = self._load(task_id)
+        if run is None:
+            raise KeyError(task_id)
+        count = 0
+        for product in run["products"]:
+            if not product["variants"]:
+                if product["stage"] != "done":
+                    product.update(stage="script_queued", message="Chờ tạo lại kịch bản")
+                    count += 1
+                continue
+            for variant in product["variants"]:
+                if variant["stage"] in ("failed", "stopped"):
+                    variant.update(stage="queued", message="Chờ chạy lại", error=None)
+                    count += 1
+        if not count:
+            raise ValueError("Không có mục lỗi / bị dừng để chạy lại")
+        runner = TaskRunner(self, run)
+        self.runners[task_id] = runner
+        runner.start(settings)
+        return self.get_task(task_id)
+
+    async def stop(self, task_id: str) -> dict[str, Any]:
+        runner = self.runners.get(task_id)
+        if runner is not None:
+            await runner.stop()
+        return self.get_task(task_id)
+
+    async def stop_all(self) -> None:
+        await asyncio.gather(*(runner.stop() for runner in list(self.runners.values())))
+
+    def delete(self, task_id: str) -> None:
+        """Removes the task from the history; its videos and files are kept."""
+        runner = self.runners.get(task_id)
+        if runner is not None and runner.running:
+            raise RuntimeError("Dừng task trước khi xoá")
+        with self.database.connect() as db:
+            if not db.execute("DELETE FROM tasks WHERE id = ?", (task_id,)).rowcount:
+                raise KeyError(task_id)
+        self.runners.pop(task_id, None)
+
     # ---- helpers for the UI
-    def random_products(self, products_dir: Path, count: int) -> list[str]:
-        names = [p["name"] for p in list_products(products_dir) if p["image_count"]]
+    def random_products(self, count: int) -> list[str]:
+        names = [p["name"] for p in self.products.list() if p["image_count"]]
         return random.sample(names, min(max(1, count), len(names)))

@@ -14,7 +14,7 @@ if str(MUSE_API_ROOT) not in sys.path:
     sys.path.insert(0, str(MUSE_API_ROOT))
 
 SETTINGS_PATH = APP_ROOT / "settings.json"
-RUNS_DIR = APP_ROOT / "runs"
+RUNS_DIR = APP_ROOT / "runs"  # older file-based task history (imported into autovideo.db once)
 OUTPUT_DIR = APP_ROOT / "output"
 
 DEFAULT_CONTINUE_MESSAGE = (
@@ -70,8 +70,10 @@ DEFAULTS: dict[str, Any] = {
     "vs_packaging_shape": "random",
     "vs_max_product_images": 4,
     "vs_timeout": 900,
-    # Concurrency
+    # Concurrency: threads = Muse workers of one task; account_max_chats = chats
+    # one Muse account runs at once over every task (shared by all users).
     "threads": 2,
+    "account_max_chats": 2,
     "script_concurrency": 2,
     "muse_retries": 3,
     # Muse image stage
@@ -111,6 +113,7 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
             out[key] = str(value)
     out["threads"] = max(1, min(20, out["threads"]))
     out["script_concurrency"] = max(1, min(10, out["script_concurrency"]))
+    out["account_max_chats"] = max(1, min(10, out["account_max_chats"]))
     out["vs_num_scenes"] = max(2, min(12, out["vs_num_scenes"]))
     out["vs_num_videos"] = max(1, min(10, out["vs_num_videos"]))
     out["max_image_rounds"] = max(1, min(10, out["max_image_rounds"]))

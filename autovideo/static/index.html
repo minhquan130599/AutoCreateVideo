@@ -12,17 +12,54 @@
     <div class="eyebrow">AUTO CREATE VIDEO</div>
     <h1>Sản xuất video tự động</h1>
     <p class="muted">Sản phẩm → Kịch bản (VideoScript) → Ảnh (Muse, nhiều lượt) → Video (Muse)</p>
+    <nav class="view-tabs" role="tablist">
+      <button type="button" class="view-tab active" data-view="production" role="tab">🎬 Sản xuất</button>
+      <button type="button" class="view-tab" data-view="library" role="tab">📚 Thư viện<span class="hide-sm"> video</span> <span id="libBadge" class="badge hidden"></span></button>
+    </nav>
   </div>
-  <div class="top-actions">
-    <span id="runPill" class="pill">Chưa chạy</span>
-    <button id="btnDownloadAll" class="ghost" type="button" title="Tải mọi video đã xong của phiên này (file .zip)">⬇ Tải tất cả video</button>
-    <button id="btnRetry" class="ghost" type="button">↻ Chạy lại mục lỗi</button>
-    <button id="btnStop" class="danger" type="button">■ Dừng</button>
-    <button id="btnStart" class="primary" type="button">▶ Bắt đầu</button>
+  <div class="topbar-right">
+    <div class="user-menu" id="userMenu">
+      <button type="button" class="user-toggle" id="userToggle" aria-haspopup="true" aria-expanded="false">👤 <b id="userName">…</b></button>
+      <span class="user-links">
+        <button type="button" class="link" id="btnChangePwd">Đổi mật khẩu</button>
+        <button type="button" class="link" id="btnLogout">Đăng xuất</button>
+      </span>
+    </div>
+    <div class="top-actions" id="productionActions">
+      <span id="runPill" class="pill">Không có task đang chạy</span>
+      <button id="btnStart" class="primary" type="button" title="Tạo một task mới với sản phẩm đã chọn và cấu hình hiện tại; các task chạy song song">▶ Tạo task &amp; chạy</button>
+    </div>
   </div>
+  <dialog id="pwdDialog" class="pwd-dialog">
+    <form id="pwdForm" class="form" method="dialog">
+      <h2>Đổi mật khẩu</h2>
+      <label>Mật khẩu hiện tại<input id="pwdCurrent" type="password" autocomplete="current-password" required></label>
+      <label>Mật khẩu mới (ít nhất 8 ký tự)<input id="pwdNew" type="password" autocomplete="new-password" minlength="8" required></label>
+      <label>Nhập lại mật khẩu mới<input id="pwdNew2" type="password" autocomplete="new-password" minlength="8" required></label>
+      <p id="pwdError" class="verror"></p>
+      <div class="row-between">
+        <button type="button" class="ghost" id="pwdCancel">Huỷ</button>
+        <button type="submit" class="primary" id="pwdSave">Lưu</button>
+      </div>
+    </form>
+  </dialog>
 </header>
 
-<main class="layout">
+<section id="viewLibrary" class="library hidden">
+  <div class="lib-toolbar card">
+    <label>Ngày<select id="libDate"><option value="">Tất cả ngày</option></select></label>
+    <label>Trạng thái<select id="libStatus"><option value="">Tất cả</option></select></label>
+    <label>Sản phẩm<select id="libProduct"><option value="">Tất cả</option></select></label>
+    <label class="grow">Tìm<input id="libSearch" placeholder="tên sản phẩm, tiêu đề, caption…"></label>
+    <button type="button" class="ghost" id="libReload">↻ Tải lại</button>
+    <button type="button" class="ghost" id="btnErrorLog">📄 Log video lỗi</button>
+  </div>
+  <div id="libSummary" class="summary"></div>
+  <div id="libList"></div>
+  <p id="libEmpty" class="empty hidden">Chưa có video nào. Video tạo xong sẽ tự xuất hiện ở đây.</p>
+</section>
+
+<main class="layout" id="viewProduction">
   <aside class="side">
     <section class="card">
       <h2><span class="step">1</span>Chọn sản phẩm</h2>
@@ -42,6 +79,7 @@
             <button class="link" type="button" id="selAll">Chọn hết</button>
             <button class="link" type="button" id="selNone">Bỏ chọn</button>
             <button class="link" type="button" id="reloadProducts">Quét lại</button>
+            <button class="link strong" type="button" id="btnNewProduct">+ Sản phẩm mới</button>
           </span>
         </div>
         <div id="productGrid" class="product-grid"></div>
@@ -98,9 +136,10 @@
       <h2><span class="step">3</span>Muse &amp; luồng chạy</h2>
       <div class="form">
         <div class="two">
-          <label>Số luồng Muse<input data-key="threads" type="number" min="1" max="20"></label>
-          <label>Luồng viết kịch bản<input data-key="script_concurrency" type="number" min="1" max="10"></label>
+          <label>Số luồng Muse / task<input data-key="threads" type="number" min="1" max="20"></label>
+          <label>Luồng viết kịch bản / task<input data-key="script_concurrency" type="number" min="1" max="10"></label>
         </div>
+        <label>Tối đa chat cùng lúc / tài khoản Muse (tính chung mọi task)<input data-key="account_max_chats" type="number" min="1" max="10"></label>
         <label>Số lần thử lại khi Muse lỗi mạng / 502<input data-key="muse_retries" type="number" min="0" max="10"></label>
       </div>
       <div class="row-between"><strong class="small">Tài khoản Muse</strong>
@@ -147,14 +186,88 @@
   </aside>
 
   <section class="board">
-    <div id="workers" class="workers"></div>
-    <div id="summary" class="summary"></div>
-    <div id="products" class="products"></div>
-    <p id="emptyBoard" class="empty">Chưa có phiên chạy. Chọn sản phẩm và bấm <strong>Bắt đầu</strong>.</p>
+    <div class="board-head">
+      <h2>Task sản xuất</h2>
+      <span class="small muted" id="taskCount"></span>
+      <button type="button" class="link" id="taskCollapseAll">Thu gọn tất cả</button>
+    </div>
+    <div id="taskList" class="task-list"></div>
+    <button type="button" class="ghost hidden" id="taskMore">Xem thêm task cũ</button>
+    <p id="emptyBoard" class="empty">Chưa có task nào. Chọn sản phẩm và bấm <strong>Tạo task &amp; chạy</strong>.</p>
   </section>
 </main>
 
+<!-- product: create / manage photos -->
+<dialog id="productDialog" class="modal wide">
+  <form method="dialog" class="modal-body" id="productForm">
+    <div class="modal-head">
+      <h2 id="productDialogTitle">Sản phẩm mới</h2>
+      <button type="button" class="link" id="productClose" aria-label="Đóng">✕</button>
+    </div>
+    <label id="productNameRow" class="field">Mã sản phẩm (tên thư mục, không đổi được sau khi tạo)
+      <input id="productName" placeholder="vd: banh_trang_tron" maxlength="60" autocomplete="off">
+    </label>
+    <div class="two">
+      <label class="field">Tên hiển thị
+        <input id="productDisplay" placeholder="vd: Bánh tráng trộn sa tế 200g (trống = tự lấy từ bao bì)" maxlength="200" autocomplete="off">
+      </label>
+      <label class="field">Ghi chú
+        <input id="productNotes" placeholder="vd: shop, giá, lưu ý khi quay…" maxlength="2000" autocomplete="off">
+      </label>
+    </div>
+    <div id="productDrop" class="dropzone" tabindex="0">
+      <input id="productFiles" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+      <b>Kéo thả ảnh vào đây</b> hoặc <span class="link-like">bấm để chọn ảnh</span>
+      <div class="small muted">JPG, PNG, WEBP · tối đa 15 MB/ảnh · ảnh rõ bao bì nhất nên đặt làm ảnh chính ★</div>
+    </div>
+    <div id="productPending" class="photo-grid"></div>
+    <div id="productImages" class="photo-grid"></div>
+    <p id="productError" class="verror"></p>
+    <div class="modal-foot">
+      <span class="small muted" id="productHint"></span>
+      <button type="submit" class="primary" id="productSave">Tạo sản phẩm</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- library: reason for a faulty video -->
+<dialog id="errorDialog" class="modal">
+  <form method="dialog" class="modal-body" id="errorForm">
+    <div class="modal-head"><h2>⚠ Đánh dấu video lỗi</h2></div>
+    <p class="small muted" id="errorVideoName"></p>
+    <div class="chips" id="errorChips"></div>
+    <label class="field">Lý do (bắt buộc)
+      <textarea id="errorReason" rows="4" maxlength="1000" placeholder="vd: Video không đúng sản phẩm mẫu — hộp kẹo bị biến thành túi"></textarea>
+    </label>
+    <p class="small muted">Lý do được ghi vào log lỗi theo ngày và theo phiên bản code, kèm file video, kịch bản, tài khoản và mã chat Muse để người kiểm tra lần ra.</p>
+    <p id="errorError" class="verror"></p>
+    <div class="modal-foot">
+      <button type="button" class="ghost" id="errorCancel">Huỷ</button>
+      <button type="submit" class="danger-solid" id="errorSave">Lưu là video lỗi</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- library: error log viewer -->
+<dialog id="errorLogDialog" class="modal wide">
+  <div class="modal-body">
+    <div class="modal-head">
+      <h2>📄 Log video lỗi</h2>
+      <button type="button" class="link" id="errorLogClose" aria-label="Đóng">✕</button>
+    </div>
+    <div class="row-between">
+      <label class="field inline">Ngày <select id="errorLogDay"></select></label>
+      <button type="button" class="ghost" id="errorLogCopy">📋 Copy log</button>
+    </div>
+    <p class="small muted">File: <code>AutoCreateVideo/logs/errors/&lt;ngày&gt;.log</code> · theo phiên bản: <code>logs/errors/by-version/</code></p>
+    <pre id="errorLogText" class="log-view"></pre>
+  </div>
+</dialog>
+
 <div id="toast" class="toast hidden"></div>
 <script src="/app.js"></script>
+<script src="/library.js"></script>
+<script src="/account.js"></script>
+<script src="/products.js"></script>
 </body>
 </html>

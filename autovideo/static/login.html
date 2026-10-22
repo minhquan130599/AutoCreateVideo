@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Đăng nhập — AutoCreateVideo</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="login-page">
+  <main class="login-box card">
+    <div class="login-brand">
+      <div class="login-logo" aria-hidden="true">🎬</div>
+      <div>
+        <div class="eyebrow">AUTO CREATE VIDEO</div>
+        <h1>Đăng nhập</h1>
+      </div>
+    </div>
+    <form id="loginForm" class="form" autocomplete="on">
+      <label>Tên đăng nhập<input id="username" name="username" autocomplete="username" required autofocus></label>
+      <label>Mật khẩu<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+      <button id="loginBtn" class="primary" type="submit">Đăng nhập</button>
+      <p id="loginError" class="verror" role="alert"></p>
+    </form>
+    <p class="login-foot">Chỉ tài khoản được cấp mới truy cập được. Không có đăng ký.</p>
+  </main>
+  <script src="/login.js"></script>
+</body>
+</html>

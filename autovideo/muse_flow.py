@@ -313,6 +313,15 @@ def mp4_duration(path: Path) -> float | None:
         return None
 
 
+def mp4_complete(path: Path) -> bool:
+    """True when the MP4 has its index ('moov' box): a download cut short lacks it and never plays."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    return b"moov" in data and b"mdat" in data
+
+
 async def send_and_collect_videos(
     connection: MuseConnection,
     *,

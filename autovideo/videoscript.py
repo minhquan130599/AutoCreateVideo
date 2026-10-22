@@ -98,6 +98,8 @@ def extract_variants(result: dict[str, Any]) -> list[dict[str, Any]]:
             "index": index + 1,
             "title": video.get("title_vi") or f"Kịch bản {index + 1}",
             "concept": video.get("concept_vibe") or "",
+            "caption": video.get("caption_vi") or "",
+            "hashtags": [str(t) for t in (video.get("hashtags") or []) if t],
             # Scenes plus the extra hook-reveal image 1B.
             "image_target": len(scenes) + 1,
             "image_prompt": image_prompt,
