@@ -90,16 +90,76 @@ function fillSettings() {
   document.querySelectorAll("[data-key]").forEach((el) => {
     const key = el.dataset.key;
     if (el.type === "checkbox") el.checked = Boolean(settings[key]);
-    else if (key === "vs_api_key") {
+    else if (key === "vs_api_key" || key === "dola_api_key") {
       el.value = "";
-      el.placeholder = settings.vs_api_key_set
-        ? "đã lưu " + (settings.vs_api_key_hint || "") + " — để trống = giữ nguyên"
-        : "chưa có key (VideoScript sẽ dùng OPENCODE_API_KEY trong .env nếu có)";
+      el.placeholder = settings[key + "_set"]
+        ? "đã lưu " + (settings[key + "_hint"] || "") + " — để trống = giữ nguyên"
+        : key === "vs_api_key" ? "chưa có key (VideoScript sẽ dùng OPENCODE_API_KEY trong .env nếu có)"
+        : "chưa có key — tạo trong dashboard Dola → API Keys";
     } else el.value = settings[key] ?? "";
   });
   updateImageHint();
+  updateEngineBox();
   renderAssign();
 }
+
+// ------------------------------------------------------------ settings panel (collapsible) + Dola
+const fieldValue = (key) => {
+  const el = document.querySelector('[data-key="' + key + '"]');
+  return !el ? settings[key] : el.type === "checkbox" ? el.checked : el.value;
+};
+const DOLA_LENGTHS = [10, 15, 30];
+
+function dolaSeconds() {
+  const chosen = Number(fieldValue("dola_duration")) || 0;
+  if (DOLA_LENGTHS.includes(chosen)) return chosen;
+  const script = Number(fieldValue("vs_video_duration")) || 15;
+  return DOLA_LENGTHS.find((d) => d >= script) || 30;
+}
+
+function updateEngineBox() {
+  const dola = fieldValue("video_engine") === "dola";
+  $("dolaBox").classList.toggle("hidden", !dola);
+  const script = Number(fieldValue("vs_video_duration")) || 15;
+  const seconds = dolaSeconds();
+  $("dolaHint").textContent = "→ Kịch bản " + script + "s → video Dola " + seconds + "s" +
+    (seconds !== script ? " (Dola chỉ làm 10/15/30s; nên đặt thời lượng kịch bản 15 hoặc 30s cho khớp)" : "") +
+    ". Seedance 2.0 khung 9:16 dài 30s tốn 1 credit, các độ dài khác 2 credit.";
+  const parts = [
+    dola ? "Dola" : "Muse",
+    script + "s",
+    (fieldValue("vs_num_scenes") || "?") + " cảnh",
+    (fieldValue("vs_num_videos") || "?") + " kịch bản/SP",
+    fieldValue("skip_images") ? "không tạo ảnh" : "tạo ảnh trước (Muse)",
+    (fieldValue("threads") || "?") + " video song song",
+  ];
+  $("settingsSummary").textContent = parts.join(" · ");
+  if (dola) loadDolaStatus();
+}
+
+let dolaStatusAt = 0;
+async function loadDolaStatus(force = false) {
+  if (!force && Date.now() - dolaStatusAt < 15000) return;
+  dolaStatusAt = Date.now();
+  try {
+    const s = await api("/api/dola/status");
+    $("dolaStatus").replaceChildren(!s.online
+      ? h("span", {class: "tag bad", title: s.error || ""}, "Không kết nối được Dola")
+      : !s.key_set ? h("span", {class: "tag warn"}, "Thiếu API key")
+      : h("span", {class: "tag ok"}, "Đang chạy · " + s.ready + "/" + s.accounts + " tài khoản sẵn sàng"));
+  } catch (error) {
+    $("dolaStatus").textContent = error.message;
+  }
+}
+
+function setSettingsOpen(open) {
+  $("settingsPanel").classList.toggle("hidden", !open);
+  $("settingsToggle").setAttribute("aria-expanded", String(open));
+  $("settingsCaret").textContent = open ? "▾" : "▸";
+  localStorageSet("acv-settings-open", open ? "1" : "0");
+}
+$("settingsToggle").addEventListener("click", () => setSettingsOpen($("settingsPanel").classList.contains("hidden")));
+setSettingsOpen(localStorageGet("acv-settings-open") === "1");
 
 let saveTimer = null;
 function scheduleSave() {
@@ -116,16 +176,16 @@ async function saveSettings() {
       : el.type === "number" ? Number(el.value) : el.value;
   });
   try {
-    const previousDirs = [settings.products_dir, settings.muse_accounts_dir, settings.videoscript_url];
+    const previousDirs = [settings.products_dir, settings.muse_accounts_dir, settings.videoscript_url, settings.dola_url];
     settings = await api("/api/settings", {
       method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
     });
     $("saveState").textContent = "Đã lưu cấu hình";
-    const keyInput = document.querySelector('[data-key="vs_api_key"]');
-    if (keyInput.value) fillSettings();
+    if (body.vs_api_key || body.dola_api_key) fillSettings();
     if (previousDirs[0] !== settings.products_dir) loadProducts();
     if (previousDirs[1] !== settings.muse_accounts_dir) loadAccounts();
     if (previousDirs[2] !== settings.videoscript_url) loadVsOptions();
+    if (previousDirs[3] !== settings.dola_url || body.dola_api_key) loadDolaStatus(true);
     renderAssign();
   } catch (error) {
     $("saveState").textContent = "Lỗi lưu: " + error.message;
@@ -160,6 +220,7 @@ document.querySelectorAll("[data-key]").forEach((el) => {
   el.addEventListener(el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input", () => {
     if (["vs_num_scenes", "vs_video_duration", "vs_muse_clip_seconds", "vs_muse_mode", "skip_images"].includes(el.dataset.key)) updateImageHint();
     if (["threads", "account_max_chats"].includes(el.dataset.key)) renderAssign();
+    updateEngineBox();
     scheduleSave();
   });
 });
@@ -356,7 +417,7 @@ function variantSteps(variant) {
 const variantCache = new Map();
 function variantNode(run, product, variant) {
   const sig = JSON.stringify([variant.stage, variant.message, variant.images.length, variant.video,
-    variant.error, variant.logs_count, variant.worker, variant.account_label,
+    variant.error, variant.logs_count, variant.worker, variant.account_label, variant.engine,
     (variant.clips || []).length, Boolean(variant.skip_images)]);
   const cached = variantCache.get(variant.id);
   if (cached && cached.sig === sig) return cached.node;
@@ -378,6 +439,7 @@ function variantNode(run, product, variant) {
     h("div", {class: "vhead"},
       h("span", {class: "vtitle"}, variant.title),
       h("span", {},
+        variant.engine ? h("span", {class: "tag engine-" + variant.engine}, variant.engine === "dola" ? "Dola" : "Muse") : null, " ",
         variant.worker ? h("span", {class: "tag idle"}, "Luồng " + variant.worker + (variant.account_label ? " · " + variant.account_label : "")) : null,
         " ", tag(variant.stage))),
     variant.concept ? h("div", {class: "small muted"}, variant.concept) : null,

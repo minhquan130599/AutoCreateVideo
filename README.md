@@ -32,6 +32,23 @@ Dashboard tự động: **sản phẩm → kịch bản (VideoScript) → ảnh 
 - "Luồng viết kịch bản / task" giới hạn số lần gọi VideoScript cùng lúc trong một task.
 - Cấu hình (`settings.json`) dùng chung cho mọi người dùng; mỗi task chụp lại cấu hình lúc bấm tạo.
 
+## Muse hoặc Dola
+
+- "Công cụ tạo video" (phần ⚙ Cài đặt): **Muse** (chat Muse, dựng theo khối 10s) hoặc **Dola**
+  (Seedance qua `E:\Dola\dola-render-gateway`, dựng một lần theo dòng thời gian của kịch bản).
+  Ảnh cảnh (khi tạo ảnh trước) luôn làm bằng Muse; video Dola không giữ tài khoản Muse.
+- Dola chỉ làm 10/15/30 giây; "Tự động" chọn độ dài ngắn nhất đủ cho kịch bản (20s → 30s).
+  Seedance 2.0 khung 9:16 dài 30s tốn 1 credit, các độ dài khác 2 credit.
+- Cần chạy dola-render-gateway (mặc định http://127.0.0.1:8000) và một API key tạo trong dashboard Dola.
+- Thư viện: nút **↻** tạo lại một video thành task mới, chọn Muse hoặc Dola; video tạo ảnh trước có thêm
+  tuỳ chọn tạo lại cả ảnh cảnh (Muse). Video cũ vẫn giữ trong thư viện.
+
+## Cài đặt theo người dùng
+
+Mỗi tài khoản đăng nhập có bộ cài đặt riêng (lưu trong `autovideo.db`), không ai sửa đè của ai.
+Các mục dùng chung cho cả máy (thư mục products, thư mục tài khoản Muse, giới hạn chat/tài khoản,
+địa chỉ VideoScript, địa chỉ + API key Dola) vẫn nằm trong `settings.json`.
+
 ## Dữ liệu
 
 Tất cả nằm trong một file SQLite `autovideo.db`: người dùng / phiên đăng nhập, sản phẩm (mã, tên hiển thị,

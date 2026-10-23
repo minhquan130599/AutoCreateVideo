@@ -27,16 +27,18 @@ from .config import (
     RECOMMENDED_IMAGE_SUFFIX,
     RECOMMENDED_VIDEO_SUFFIX,
     load_settings,
+    SECRET_KEYS,
     public_settings,
-    save_settings,
 )
 from .db import Database
 from .engine import TaskManager, load_accounts, safe_name
 from .library import STATUSES
 from .products import MAX_IMAGE_BYTES
+from .user_settings import SettingsStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 database = Database()
+user_settings = SettingsStore(database)
 manager: TaskManager | None = None
 
 
@@ -175,9 +177,14 @@ def username(request: Request) -> str | None:
     return user["username"] if user else None
 
 
+def settings_for(request: Request) -> dict[str, Any]:
+    """The signed-in user's settings (each user has their own; shared ones come from settings.json)."""
+    return user_settings.get(username(request))
+
+
 @app.get("/api/settings")
-async def get_settings() -> dict[str, Any]:
-    return public_settings(load_settings())
+async def get_settings(request: Request) -> dict[str, Any]:
+    return public_settings(settings_for(request))
 
 
 @app.get("/api/settings/templates")
@@ -186,14 +193,15 @@ async def settings_templates() -> dict[str, str]:
 
 
 @app.put("/api/settings")
-async def put_settings(body: dict[str, Any]) -> dict[str, Any]:
-    current = load_settings()
-    # An empty key field means "keep the saved key".
-    if not body.get("vs_api_key"):
-        body["vs_api_key"] = current.get("vs_api_key", "")
-    if body.get("vs_api_key_clear"):
-        body["vs_api_key"] = ""
-    return public_settings(save_settings({**current, **body}))
+async def put_settings(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    current = settings_for(request)
+    for name in SECRET_KEYS:
+        # An empty key field means "keep the saved key".
+        if not body.get(name):
+            body[name] = current.get(name, "")
+        if body.get(f"{name}_clear"):
+            body[name] = ""
+    return public_settings(user_settings.save(username(request), {**current, **body}))
 
 
 # ---- products: name / notes / photo list in the database, photo files in products/<slug>/
@@ -352,7 +360,7 @@ async def get_task_variant(task_id: str, variant_id: str) -> dict[str, Any]:
 
 @app.post("/api/tasks", status_code=201)
 async def create_task(body: StartRequest, request: Request) -> dict[str, Any]:
-    settings = load_settings()
+    settings = settings_for(request)
     if body.mode == "random":
         names = manager.random_products(body.count)
     else:
@@ -362,8 +370,8 @@ async def create_task(body: StartRequest, request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/tasks/{task_id}/retry")
-async def retry_task(task_id: str) -> dict[str, Any]:
-    task_call(manager.retry, task_id, load_settings())
+async def retry_task(task_id: str, request: Request) -> dict[str, Any]:
+    task_call(manager.retry, task_id, settings_for(request))
     return task_call(manager.get_task_slim, task_id)
 
 
@@ -521,6 +529,38 @@ async def library_error_log(date: str | None = None) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"days": days, "date": day, "text": text}
+
+
+class RegenerateRequest(BaseModel):
+    engine: str = "muse"        # "muse" | "dola"
+    redo_images: bool = False   # image-first videos only: make the scene images again (Muse)
+
+
+@app.post("/api/library/{item_id}/regenerate", status_code=201)
+async def library_regenerate(item_id: str, body: RegenerateRequest, request: Request) -> dict[str, Any]:
+    """Remake one video as a new task (the original stays in the library)."""
+    try:
+        item = manager.library.get(item_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Không tìm thấy video") from exc
+    task = task_call(manager.regenerate, item, body.engine, body.redo_images, settings_for(request), username(request))
+    return task_call(manager.get_task_slim, task["run"]["id"])
+
+
+@app.get("/api/dola/status")
+async def dola_status(request: Request) -> dict[str, Any]:
+    """Whether dola-render-gateway answers, and how many of its accounts can render now."""
+    settings = settings_for(request)
+    base = settings["dola_url"].rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            health = (await client.get(f"{base}/health")).json()
+    except Exception as exc:
+        return {"online": False, "error": str(exc)[:200], "key_set": bool(settings.get("dola_api_key"))}
+    accounts = health.get("accounts") or []
+    ready = [a for a in accounts if not a.get("rate_limited") and not a.get("quota_blocked")]
+    return {"online": True, "accounts": len(accounts), "ready": len(ready),
+            "pending": health.get("pending_tasks"), "key_set": bool(settings.get("dola_api_key"))}
 
 
 @app.get("/api/library/{item_id}/file")

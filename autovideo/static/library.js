@@ -182,7 +182,8 @@ function libCard(item) {
     h("div", {class: "lib-body"},
       h("div", {class: "lib-title", title: item.title}, item.title || ("Kịch bản " + (item.variant_index || ""))),
       h("div", {class: "lib-meta"}, "KB" + (item.variant_index || "?") + " · " + shortTime(item.created_at).slice(11) +
-        (item.account ? " · " + item.account.split("@")[0] : "")),
+        (item.account ? " · " + item.account.split("@")[0] : "") +
+        ((item.mode || {}).engine === "dola" ? "" : (item.mode || {}).engine === "muse" ? " · Muse" : "")),
       item.status === "error" && item.error_reason ? h("div", {class: "lib-error", title: "Bấm để sửa lý do",
         onclick: () => askErrorReason(item)},
         h("b", {}, "⚠ Lỗi · " + (item.error_by || "?") + " · " + shortTime(item.error_at)), item.error_reason) : null,
@@ -193,6 +194,7 @@ function libCard(item) {
       h("div", {class: "lib-btns"},
         h("button", {type: "button", class: "primary", onclick: () => downloadItem(item)}, "⬇ Tải về"),
         h("button", {type: "button", title: "Copy caption + hashtag", onclick: () => copyCaption(item)}, "📋"),
+        h("button", {type: "button", title: "Tạo lại video này (Muse hoặc Dola)", onclick: () => openRegenerate(item)}, "↻"),
         h("button", {type: "button", class: "danger", title: "Xoá khỏi thư viện", onclick: () => removeItem(item)}, "🗑"))));
   libCardCache.set(item.id, {sig, node});
   return node;
@@ -336,3 +338,51 @@ $("libReload").addEventListener("click", loadLibrary);
 setInterval(() => { if (libView === "library" && !document.hidden) loadLibrary(); }, 15000);
 loadLibrary();
 if (localStorageGet("acv-view") === "library") showView("library");
+
+
+// ------------------------------------------------------------ remake a video (Muse or Dola)
+const regenDialog = $("regenDialog");
+let regenItem = null;
+
+function updateRegenHint() {
+  const engine = document.querySelector('input[name="regenEngine"]:checked').value;
+  const scenes = regenItem && regenItem.image_source !== "product";
+  const redo = scenes && $("regenImages").checked;
+  $("regenHint").textContent = !scenes
+    ? "Video này tạo thẳng từ ảnh sản phẩm: " + (engine === "dola" ? "Dola" : "Muse") + " dựng lại video từ ảnh sản phẩm gốc."
+    : redo ? "Muse tạo lại toàn bộ ảnh cảnh, sau đó " + (engine === "dola" ? "Dola" : "Muse") + " dựng video."
+    : "Dùng lại các ảnh cảnh đã tạo, chỉ dựng lại video bằng " + (engine === "dola" ? "Dola" : "Muse") + ".";
+}
+
+function openRegenerate(item) {
+  regenItem = item;
+  $("regenVideoName").textContent = (item.product_name || item.product) + " · KB" + (item.variant_index || "?") + " — " + (item.title || "");
+  const scenes = item.image_source !== "product";
+  $("regenImagesRow").classList.toggle("hidden", !scenes);
+  $("regenImages").checked = false;
+  $("regenError").textContent = "";
+  updateRegenHint();
+  regenDialog.showModal();
+}
+
+document.querySelectorAll('input[name="regenEngine"]').forEach((el) => el.addEventListener("change", updateRegenHint));
+$("regenImages").addEventListener("change", updateRegenHint);
+$("regenCancel").addEventListener("click", () => regenDialog.close());
+$("regenForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const engine = document.querySelector('input[name="regenEngine"]:checked').value;
+  $("regenSave").disabled = true;
+  try {
+    const task = await api("/api/library/" + regenItem.id + "/regenerate", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({engine, redo_images: regenItem.image_source !== "product" && $("regenImages").checked}),
+    });
+    regenDialog.close();
+    if (typeof setOpen === "function") setOpen(task.run.id, true);
+    toast("Đã tạo task " + task.run.id + " để tạo lại video — theo dõi ở tab Sản xuất. Video mới sẽ vào thư viện khi xong.");
+  } catch (error) {
+    $("regenError").textContent = error.message;
+  } finally {
+    $("regenSave").disabled = false;
+  }
+});

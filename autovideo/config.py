@@ -91,7 +91,23 @@ DEFAULTS: dict[str, Any] = {
     "video_timeout": 1800,
     "video_idle_seconds": 90,
     "video_attempts": 3,
+    # Video engine: "muse" (chat with Muse) or "dola" (dola-render-gateway, Seedance).
+    # Images are always made with Muse.
+    "video_engine": "muse",
+    "dola_url": "http://127.0.0.1:8000",
+    "dola_api_key": "",
+    "dola_model": "seedance-2.0",
+    "dola_duration": 0,          # 0 = shortest Dola length (10/15/30s) that fits the script
+    "dola_timeout": 2400,
+    "dola_max_images": 6,
 }
+
+# Shared by every user (one machine, one set of accounts and services); everything else
+# is kept per user so people do not change each other's settings.
+SYSTEM_KEYS = {"products_dir", "muse_accounts_dir", "account_max_chats", "videoscript_url",
+               "dola_url", "dola_api_key"}
+SECRET_KEYS = ("vs_api_key", "dola_api_key")
+DOLA_DURATIONS = (10, 15, 30)
 
 INT_KEYS = {k for k, v in DEFAULTS.items() if isinstance(v, int) and not isinstance(v, bool)}
 BOOL_KEYS = {k for k, v in DEFAULTS.items() if isinstance(v, bool)}
@@ -122,6 +138,11 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
     out["vs_muse_clip_seconds"] = max(3, min(10, out["vs_muse_clip_seconds"]))
     if out["vs_muse_mode"] not in ("block", "shot"):
         out["vs_muse_mode"] = "block"
+    if out["video_engine"] not in ("muse", "dola"):
+        out["video_engine"] = "muse"
+    if out["dola_duration"] not in DOLA_DURATIONS:
+        out["dola_duration"] = 0
+    out["dola_max_images"] = max(1, min(12, out["dola_max_images"]))
     out["vs_max_tokens"] = max(2000, min(64000, out["vs_max_tokens"]))
     return out
 
@@ -140,9 +161,19 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """Settings for the browser: secrets are never sent back, only whether they are set."""
     out = dict(settings)
-    key = out.get("vs_api_key") or ""
-    out["vs_api_key"] = ""
-    out["vs_api_key_set"] = bool(key)
-    out["vs_api_key_hint"] = ("…" + key[-4:]) if len(key) > 8 else ""
+    for name in SECRET_KEYS:
+        key = out.get(name) or ""
+        out[name] = ""
+        out[f"{name}_set"] = bool(key)
+        out[f"{name}_hint"] = ("…" + key[-4:]) if len(key) > 8 else ""
     return out
+
+
+def dola_duration(settings: dict[str, Any], script_seconds: int) -> int:
+    """Dola renders 10, 15 or 30 s: the chosen length, else the shortest one that still fits the
+    whole script (a 20 s script -> 30 s; squeezing it into 15 s makes the motion rushed)."""
+    if settings.get("dola_duration") in DOLA_DURATIONS:
+        return settings["dola_duration"]
+    return next((d for d in DOLA_DURATIONS if d >= script_seconds), DOLA_DURATIONS[-1])

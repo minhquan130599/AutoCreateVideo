@@ -86,6 +86,15 @@
       </div>
     </section>
 
+    <section class="card settings-toggle-card">
+      <button type="button" class="settings-toggle" id="settingsToggle" aria-expanded="false" aria-controls="settingsPanel">
+        <span class="settings-toggle-title">⚙ Cài đặt tạo video <span class="small muted">(riêng của bạn)</span></span>
+        <span class="caret" id="settingsCaret">▸</span>
+      </button>
+      <div class="settings-summary small muted" id="settingsSummary"></div>
+    </section>
+
+    <div id="settingsPanel" class="settings-panel hidden">
     <section class="card">
       <h2><span class="step">2</span>Tham số kịch bản (VideoScript)</h2>
       <p class="small" id="vsStatus"></p>
@@ -102,7 +111,7 @@
           <label>Số cảnh<input data-key="vs_num_scenes" type="number" min="2" max="12"></label>
         </div>
         <p class="small muted" id="imageHint"></p>
-        <label class="check"><input type="checkbox" data-key="skip_images"> Không tạo ảnh trước — Muse tạo video thẳng từ ảnh sản phẩm gốc</label>
+        <label class="check"><input type="checkbox" data-key="skip_images"> Không tạo ảnh trước — tạo video thẳng từ ảnh sản phẩm gốc</label>
         <p class="small muted">Khi bật: bỏ qua bước tạo 6 ảnh, gửi ảnh sản phẩm gốc (file tên bắt đầu bằng <code>ref</code>/<code>main</code> được ưu tiên) + prompt video từng clip. Nhanh hơn, ít lượt hơn; không có ảnh khung đầu cho từng cảnh.</p>
         <label>Cách tạo video Muse
           <select data-key="vs_muse_mode">
@@ -133,10 +142,39 @@
     </section>
 
     <section class="card">
-      <h2><span class="step">3</span>Muse &amp; luồng chạy</h2>
+      <h2><span class="step">3</span>Tạo video &amp; luồng chạy</h2>
       <div class="form">
+        <label>Công cụ tạo video
+          <select data-key="video_engine">
+            <option value="muse">Muse — chat Muse dựng video theo khối 10s</option>
+            <option value="dola">Dola — Seedance qua dola-render-gateway</option>
+          </select>
+        </label>
+        <p class="small muted">Ảnh cảnh (khi bật tạo ảnh trước) luôn tạo bằng Muse. Với Dola, video dựng một lần theo dòng thời gian của kịch bản, gửi kèm ảnh cảnh hoặc ảnh sản phẩm.</p>
+        <div id="dolaBox" class="dola-box">
+          <div class="row-between"><strong class="small">Dola</strong><span class="small" id="dolaStatus"></span></div>
+          <div class="two">
+            <label>Model
+              <select data-key="dola_model">
+                <option value="seedance-2.0">Seedance 2.0</option>
+                <option value="seedance-2.5">Seedance 2.5 (tốn credit hơn)</option>
+              </select>
+            </label>
+            <label>Độ dài video Dola
+              <select data-key="dola_duration">
+                <option value="0">Tự động (vừa kịch bản)</option>
+                <option value="10">10 giây</option>
+                <option value="15">15 giây</option>
+                <option value="30">30 giây</option>
+              </select>
+            </label>
+          </div>
+          <p class="small muted" id="dolaHint"></p>
+          <label>Địa chỉ Dola <span class="muted">(dùng chung)</span><input data-key="dola_url" placeholder="http://127.0.0.1:8000"></label>
+          <label>API key Dola <span class="muted">(dùng chung)</span><input data-key="dola_api_key" type="password" autocomplete="off" placeholder="tạo trong dashboard Dola → API Keys"></label>
+        </div>
         <div class="two">
-          <label>Số luồng Muse / task<input data-key="threads" type="number" min="1" max="20"></label>
+          <label>Số video song song / task<input data-key="threads" type="number" min="1" max="20"></label>
           <label>Luồng viết kịch bản / task<input data-key="script_concurrency" type="number" min="1" max="10"></label>
         </div>
         <label>Tối đa chat cùng lúc / tài khoản Muse (tính chung mọi task)<input data-key="account_max_chats" type="number" min="1" max="10"></label>
@@ -183,6 +221,7 @@
       </details>
       <p class="small muted" id="saveState"></p>
     </section>
+    </div>
   </aside>
 
   <section class="board">
@@ -244,6 +283,27 @@
     <div class="modal-foot">
       <button type="button" class="ghost" id="errorCancel">Huỷ</button>
       <button type="submit" class="danger-solid" id="errorSave">Lưu là video lỗi</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- library: remake a video -->
+<dialog id="regenDialog" class="modal">
+  <form method="dialog" class="modal-body" id="regenForm">
+    <div class="modal-head"><h2>↻ Tạo lại video</h2></div>
+    <p class="small muted" id="regenVideoName"></p>
+    <div class="field">Tạo lại bằng
+      <div class="seg regen-engines">
+        <label><input type="radio" name="regenEngine" value="muse" checked> Muse</label>
+        <label><input type="radio" name="regenEngine" value="dola"> Dola (Seedance)</label>
+      </div>
+    </div>
+    <label class="check" id="regenImagesRow"><input type="checkbox" id="regenImages"> Tạo lại cả ảnh cảnh (bằng Muse)</label>
+    <p class="small muted" id="regenHint"></p>
+    <p id="regenError" class="verror"></p>
+    <div class="modal-foot">
+      <button type="button" class="ghost" id="regenCancel">Huỷ</button>
+      <button type="submit" class="primary" id="regenSave">Tạo lại</button>
     </div>
   </form>
 </dialog>

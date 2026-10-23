@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .config import OUTPUT_DIR, load_settings
+from .config import OUTPUT_DIR, dola_duration, load_settings
 from .db import Database, task_summary, write_task
 from .images import shrink_copy
 from .library import Library
@@ -35,7 +35,8 @@ from .muse_flow import (
     send_and_collect_videos,
     video_name,
 )
-from .videoscript import extract_variants, generate_scripts
+from .dola import dola_rules, generate_video as dola_generate
+from .videoscript import dola_prompt, extract_variants, generate_scripts
 
 FINAL_VARIANT = {"done", "failed", "stopped"}
 SAVE_DELAY = 1.0  # seconds: progress of a running task is written at most this often
@@ -183,6 +184,7 @@ class TaskRunner:
         self._queue: asyncio.Queue | None = None
         self._dirty = False
         self._flush_handle: asyncio.TimerHandle | None = None
+        self._slots: dict[int, dict[str, Any]] = {}  # worker id -> Muse account + connection in use
 
     # ---- persistence (debounced: a running task changes many times a second)
     def save(self) -> None:
@@ -228,8 +230,9 @@ class TaskRunner:
             "duration": settings["vs_video_duration"],
             "scenes": settings["vs_num_scenes"],
             "model": settings["vs_model"],
+            "engine": settings["video_engine"],
         }
-        self.run["settings"] = {k: v for k, v in settings.items() if k != "vs_api_key"}
+        self.run["settings"] = {k: v for k, v in settings.items() if k not in ("vs_api_key", "dola_api_key")}
         self.run["status"] = "running"
         self.run.pop("finished_at", None)
         self.save()
@@ -256,7 +259,7 @@ class TaskRunner:
         workers: list[asyncio.Task] = []
         try:
             accounts = [a for a in load_accounts(Path(settings["muse_accounts_dir"])) if a["usable"]]
-            if not accounts:
+            if not accounts and self._muse_needed():
                 reason = "Không có tài khoản Muse sẵn sàng (đăng nhập trong MuseAI-API)"
                 for product in run["products"]:
                     if product["stage"] == "script_queued":
@@ -370,8 +373,10 @@ class TaskRunner:
                 "image_target": item["image_target"],
                 "image_prompt": item["image_prompt"],
                 "video_prompt": item["video_prompt"],
+                "dola_prompt": item.get("dola_prompt") or "",
+                "script_seconds": settings["vs_video_duration"],
                 "stage": "queued",
-                "message": "Chờ luồng Muse rảnh",
+                "message": "Chờ luồng rảnh",
                 "images": [],
                 "image_rounds": 0,
                 "video": None,
@@ -384,6 +389,37 @@ class TaskRunner:
         product["stage"] = "scripted"
         self.log(product, f"Đã tạo {len(variants)} kịch bản")
 
+    def _engine(self, variant: dict[str, Any]) -> str:
+        return variant.get("engine") or self.settings["video_engine"]
+
+    def _images_ready(self, product: dict[str, Any], variant: dict[str, Any]) -> bool:
+        img_dir = self._product_dir(product) / f"v{variant['index']}" / "images"
+        existing = [img_dir / Path(item["url"]).name for item in variant.get("images") or []]
+        return len(existing) >= variant["image_target"] and all(p.exists() for p in existing)
+
+    def _needs_muse(self, product: dict[str, Any], variant: dict[str, Any]) -> bool:
+        """Muse makes every image and the Muse videos; a Dola video from product photos
+        or from images made earlier needs no Muse chat at all."""
+        if self._engine(variant) == "muse":
+            return True
+        return product.get("image_source") != "product" and not self._images_ready(product, variant)
+
+    def _muse_needed(self) -> bool:
+        for product in self.run["products"]:
+            if not product["variants"]:
+                if self.settings["video_engine"] == "muse" or not self.settings["skip_images"]:
+                    return True
+            if any(self._needs_muse(product, v) for v in product["variants"] if v["stage"] == "queued"):
+                return True
+        return False
+
+    async def _release_muse(self, worker: dict[str, Any]) -> None:
+        slot = self._slots.pop(worker["id"], None)
+        if slot:
+            if slot.get("connection") is not None:
+                await slot["connection"].reset()
+            await self.manager.pool.release(slot["account"]["id"])
+
     async def _worker(self, worker: dict[str, Any]) -> None:
         pool = self.manager.pool
         while True:
@@ -392,14 +428,17 @@ class TaskRunner:
                 break
             product, variant = job
             worker.update(status="waiting", current=f"{product['name']} · KB{variant['index']}", account_label=None)
-            variant["message"] = "Chờ tài khoản Muse rảnh"
-            account = None
             connection = None
             try:
-                account = await pool.acquire()
-                worker.update(status="busy", account_label=account["label"])
-                # One fresh connection (and chat) per video on the account it got.
-                connection = MuseConnection(Path(account["state_dir"]))
+                if self._needs_muse(product, variant):
+                    variant["message"] = "Chờ tài khoản Muse rảnh"
+                    account = await pool.acquire()
+                    # One fresh connection (and chat) per video on the account it got.
+                    connection = MuseConnection(Path(account["state_dir"]))
+                    self._slots[worker["id"]] = {"account": account, "connection": connection}
+                    worker.update(status="busy", account_label=account["label"])
+                else:
+                    worker.update(status="busy", account_label="Dola")
                 await self._produce_with_retry(connection, worker, product, variant)
                 worker["done"] += 1
             except asyncio.CancelledError:
@@ -412,10 +451,7 @@ class TaskRunner:
                 variant["finished_at"] = now()
                 self.log(variant, f"Lỗi: {exc}")
             finally:
-                if connection is not None:
-                    await connection.reset()
-                if account is not None:
-                    await pool.release(account["id"])
+                await self._release_muse(worker)
                 worker.update(status="idle", current=None)
                 self._refresh_product(product)
                 self.save()
@@ -439,10 +475,11 @@ class TaskRunner:
             except Exception as exc:
                 if attempt >= retries or not is_transient(exc):
                     raise
-                await connection.reset()
+                if connection is not None:
+                    await connection.reset()
                 wait = 30 * (attempt + 1)
                 variant["stage"] = "queued"
-                self.log(variant, f"Lỗi tạm thời từ Muse ({exc}); thử lại sau {wait}s "
+                self.log(variant, f"Lỗi tạm thời ({exc}); thử lại sau {wait}s "
                                   f"(lần {attempt + 1}/{retries})")
                 await asyncio.sleep(wait)
 
@@ -465,8 +502,12 @@ class TaskRunner:
         session_id = str(uuid.uuid4())
         variant["session_id"] = session_id
 
-        self.log(variant, f"Luồng {worker['id']} ({worker['account_label']}) kết nối Muse")
-        await connection.get()
+        engine = variant["engine"] = self._engine(variant)
+        if connection is not None and worker["id"] in self._slots:  # (a retry after a Dola error has none)
+            self.log(variant, f"Luồng {worker['id']} ({worker['account_label']}) kết nối Muse")
+            await connection.get()
+        else:
+            self.log(variant, f"Luồng {worker['id']} tạo video bằng Dola")
 
         existing = [img_dir / Path(item["url"]).name for item in variant["images"]]
         # The Muse prompt was written for one image source when the scripts were made;
@@ -487,6 +528,15 @@ class TaskRunner:
 
         # ---- video
         variant["stage"] = "video"
+        if engine == "dola":
+            # The Muse chat is no longer needed: free it for other videos while Dola renders.
+            await self._release_muse(worker)
+            finals = await self._produce_video_dola(variant, product, refs if skip_images else images, vdir, skip_images)
+            variant.update(video=file_url(finals[0]), videos=[file_url(v) for v in finals],
+                           stage="done", finished_at=now(), account_label="Dola")
+            self.log(variant, "Hoàn tất: video Dola")
+            self.manager.library.add_from_variant(self.run, product, variant)
+            return
         shutil.rmtree(send_dir, ignore_errors=True)
         # Attachment order matters: scene images 1A, 1B, 2..N are referenced by position
         # in the Muse prompt; in no-image mode only product photos are sent.
@@ -505,6 +555,37 @@ class TaskRunner:
         variant["finished_at"] = now()
         self.log(variant, f"Hoàn tất: {len(finals)} video hoàn chỉnh")
         self.manager.library.add_from_variant(self.run, product, variant)
+
+    async def _produce_video_dola(self, variant: dict[str, Any], product: dict[str, Any], sources: list[Path],
+                                  vdir: Path, from_product: bool) -> list[Path]:
+        settings = self.settings
+        prompt = variant.get("dola_prompt") or ""
+        if not prompt:
+            try:  # scripts made before Dola support: read it from the saved script
+                prompt = dola_prompt(json.loads((vdir / "script.json").read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                prompt = ""
+            variant["dola_prompt"] = prompt
+        if not prompt:
+            raise RuntimeError("Kịch bản không có prompt dòng thời gian cho Dola")
+        full_prompt = prompt + "\n\n" + dola_rules(from_product, settings["vs_prompt_language"] != "en")
+        seconds = dola_duration(settings, int(variant.get("script_seconds") or settings["vs_video_duration"]))
+        images = sources[: settings["dola_max_images"]]
+        video_dir = vdir / "video"
+        shutil.rmtree(video_dir, ignore_errors=True)
+        variant.update(clips=[], video=None, videos=[])
+        self.log(variant, f"Gửi {len(images)} ảnh + prompt lên Dola ({settings['dola_model']}, {seconds}s)")
+        target = video_dir / f"{safe_name(product['name'])}_v{variant['index']}_dola_{seconds}s.mp4"
+
+        def status(text: str) -> None:
+            variant["message"] = text
+            self.log(variant, text)
+
+        path = await dola_generate(settings, prompt=full_prompt, images=images, duration=seconds,
+                                   ratio=settings["vs_aspect_ratio"], target=target, on_status=status)
+        if not mp4_complete(path):
+            raise RuntimeError("Video Dola tải về bị thiếu dữ liệu")
+        return [path]
 
     @staticmethod
     async def _download(connection: MuseConnection, kind: str, ref: Any, path: Path) -> Path:
@@ -906,6 +987,83 @@ class TaskManager:
         runner = TaskRunner(self, run)
         self.runners[task_id] = runner
         runner.start(settings)
+        return self.get_task(task_id)
+
+    def regenerate(self, item: dict[str, Any], engine: str, redo_images: bool,
+                   settings: dict[str, Any], user: str | None) -> dict[str, Any]:
+        """New task that remakes one library video with Muse or Dola, reusing its script
+        (and its images unless they should be made again)."""
+        if engine not in ("muse", "dola"):
+            raise ValueError("Chỉ tạo lại bằng Muse hoặc Dola")
+        run_id, _, variant_id = str(item.get("key") or "").partition(":")
+        source = self.runners[run_id].run if run_id in self.runners else self._load(run_id)
+        found = None
+        for product in (source or {}).get("products", []):
+            for variant in product["variants"]:
+                if variant["id"] == variant_id:
+                    found = (product, variant)
+        if not found:
+            raise ValueError("Không còn dữ liệu kịch bản của video này (task đã bị xoá)")
+        product, variant = found
+        task_id = self._new_id()
+        old_dir = OUTPUT_DIR / run_id / safe_name(product["name"]) / f"v{variant['index']}"
+        new_dir = OUTPUT_DIR / task_id / safe_name(product["name"]) / f"v{variant['index']}"
+        new_dir.mkdir(parents=True, exist_ok=True)
+        if (old_dir / "script.json").is_file():
+            shutil.copy2(old_dir / "script.json", new_dir / "script.json")
+        images = []
+        scenes = product.get("image_source") != "product"
+        if scenes and not redo_images:
+            # Keep the images already made: copied so the new task stands on its own.
+            for image in variant.get("images") or []:
+                src = old_dir / "images" / Path(image["url"]).name
+                if src.is_file():
+                    (new_dir / "images").mkdir(exist_ok=True)
+                    dst = Path(shutil.copy2(src, new_dir / "images" / src.name))
+                    images.append({**image, "url": file_url(dst)})
+        new_variant = {
+            **{k: variant.get(k) for k in ("index", "title", "concept", "caption", "hashtags", "image_target",
+                                           "image_prompt", "video_prompt", "dola_prompt", "script_seconds")},
+            "id": uuid.uuid4().hex[:10],
+            "engine": engine,
+            "regenerated_from": item["id"],
+            "stage": "queued",
+            "message": "Chờ tạo lại",
+            "images": images,
+            "image_rounds": 0,
+            "video": None,
+            "session_id": None,
+            "worker": None,
+            "account_label": None,
+            "error": None,
+            "logs": [],
+        }
+        if not new_variant.get("script_seconds"):
+            new_variant["script_seconds"] = (source.get("mode") or {}).get("duration") or settings["vs_video_duration"]
+        what = ("ảnh + video" if scenes and redo_images else "video") + (" bằng Dola" if engine == "dola" else " bằng Muse")
+        run = {
+            "id": task_id,
+            "created_at": now(),
+            "created_by": user,
+            "status": "running",
+            "regenerate_of": item["id"],
+            "products": [{
+                "id": uuid.uuid4().hex[:10],
+                "name": product["name"],
+                "product_name": product.get("product_name"),
+                "image_source": product.get("image_source"),
+                "scripts_url": product.get("scripts_url"),
+                "stage": "scripted",
+                "message": f"Tạo lại {what}: KB{variant['index']} của task {run_id}",
+                "variants": [new_variant],
+                "logs": [],
+            }],
+        }
+        runner = TaskRunner(self, run)
+        self.runners[task_id] = runner
+        # The regenerated video keeps the original script's image source and length.
+        runner.start({**settings, "video_engine": engine, "threads": 1,
+                      "skip_images": product.get("image_source") == "product"})
         return self.get_task(task_id)
 
     async def stop(self, task_id: str) -> dict[str, Any]:

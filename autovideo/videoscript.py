@@ -82,6 +82,14 @@ async def generate_scripts(
     raise TimeoutError("VideoScript tạo kịch bản quá thời gian cho phép")
 
 
+def dola_prompt(video: dict[str, Any]) -> str:
+    """Prompt for Dola (Seedance): one continuous video from the script's shot list
+    ("0-6s: ...", "6-10s: ..."), which Seedance follows as written."""
+    vp = video.get("video_prompt") or {}
+    return (vp.get("video_prompt_seedance") or vp.get("video_prompt_grok")
+            or vp.get("master_ai_video_prompt") or "").strip()
+
+
 def extract_variants(result: dict[str, Any]) -> list[dict[str, Any]]:
     """Pick the fields the Muse pipeline needs from each generated script."""
     data = result.get("data") or {}
@@ -104,6 +112,7 @@ def extract_variants(result: dict[str, Any]) -> list[dict[str, Any]]:
             "image_target": len(scenes) + 1,
             "image_prompt": image_prompt,
             "video_prompt": video_prompt,
+            "dola_prompt": dola_prompt(video),
             "script": video,
         })
     return variants
