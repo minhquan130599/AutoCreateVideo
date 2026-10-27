@@ -373,3 +373,34 @@ a.button-like:hover { border-color: var(--accent); text-decoration: none; }
 @media (prefers-color-scheme: dark) { .tag.engine-dola { background: #3b1028; color: #f9a8d4; } }
 .regen-engines { margin-top: 6px; }
 .side > *, .settings-panel > * { flex-shrink: 0; } /* the sidebar scrolls; its cards must not be squeezed */
+
+.product { position: relative; }
+.pwarn { position: absolute; left: 6px; top: 30px; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 6px; white-space: nowrap;
+  background: var(--warn-soft); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); }
+
+
+/* ---- manual storyboard */
+.sb-box { border: 1px dashed var(--warn); background: var(--warn-soft); border-radius: 12px; padding: 10px 12px; margin: 8px 0;
+  display: flex; flex-direction: column; gap: 6px; }
+.sb-box ol { margin: 0; padding-left: 18px; }
+.sb-photos { display: flex; gap: 6px; flex-wrap: wrap; }
+.sb-photos a { position: relative; display: block; }
+.sb-photos img { width: 56px; height: 56px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); display: block; }
+.sb-photos span { position: absolute; top: 2px; left: 4px; color: #f59e0b; font-weight: 800; text-shadow: 0 0 3px #000; }
+.row-btns { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sb-prompt { width: 100%; font-size: 12px; }
+.stp.wait { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
+
+/* ---- product reference sheet */
+.ref-sheet { border: 1px solid var(--border); background: var(--surface-2); border-radius: 12px; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 6px; margin: 4px 0 8px; }
+#productPackaging { width: 100%; }
+
+/* library pages */
+.lib-pager-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 10px 0 4px; }
+.lib-pager-row:has(.pager:empty) { display: none; }
+.pager { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.pager.bottom { justify-content: center; margin: 14px 0 6px; }
+.pager button { min-width: 38px; padding: 6px 10px; }
+.pager button.active { background: var(--accent, #2563eb); color: #fff; border-color: transparent; }
+.pager .gap { opacity: .6; padding: 0 2px; }

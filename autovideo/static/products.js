@@ -6,7 +6,7 @@ const productDialog = $("productDialog");
 let productMode = "create";   // "create" | "manage"
 let productCurrent = null;    // product (folder) name in manage mode
 let pendingFiles = [];        // files picked before the product exists (create mode)
-let productSaved = {display_name: "", notes: ""}; // to save name / notes only when changed
+let productSaved = {display_name: "", notes: ""}; // to save the fields only when changed
 
 function openProductDialog(name) {
   productMode = name ? "manage" : "create";
@@ -17,14 +17,19 @@ function openProductDialog(name) {
   $("productDisplay").value = "";
   $("productNotes").value = "";
   productSaved = {display_name: "", notes: ""};
+  $("refSheetBox").classList.toggle("hidden", !name);
+  $("refPrompt").classList.add("hidden");
+  $("refStatus").textContent = "";
   $("productNameRow").classList.toggle("hidden", Boolean(name));
   $("productDialogTitle").textContent = name ? "Ảnh sản phẩm: " + name : "Sản phẩm mới";
   $("productSave").textContent = name ? "Lưu & đóng" : "Tạo sản phẩm";
-  $("productHint").textContent = name ? "Ảnh ★ chính luôn được gửi đầu tiên cho VideoScript và Muse." : "Có thể thêm ảnh ngay hoặc sau khi tạo.";
+  $("productHint").textContent = name
+    ? "★ = ảnh bao bì chuẩn (chụp rõ mặt trước bao bì, đủ sáng): luôn gửi đầu tiên và là mẫu bao bì duy nhất trong video."
+    : "Có thể thêm ảnh ngay hoặc sau khi tạo. Nhớ có 1 ảnh chụp rõ mặt trước bao bì để đặt ★.";
   $("productPending").replaceChildren();
   $("productImages").replaceChildren();
   productDialog.showModal();
-  if (name) loadProductImages();
+  if (name) { loadProductImages(); pollReferenceJob(true); }
   else $("productName").focus();
 }
 window.openProductDialog = openProductDialog;
@@ -153,7 +158,8 @@ $("productForm").addEventListener("submit", async (event) => {
   $("productSave").disabled = true;
   try {
     const created = await api("/api/products", {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, ...fields}),
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name, display_name: fields.display_name, notes: fields.notes}),
     });
     if (pendingFiles.length) await uploadFiles(created.name, pendingFiles);
     pendingFiles.forEach((f) => URL.revokeObjectURL(f.preview));
@@ -168,3 +174,51 @@ $("productForm").addEventListener("submit", async (event) => {
 });
 $("productClose").addEventListener("click", () => productDialog.close());
 $("btnNewProduct").addEventListener("click", () => openProductDialog(null));
+
+
+// ---- product reference sheet (ChatGPT prompt or made by Muse)
+async function saveFieldsFirst() {
+  // The prompt uses the saved product name: save edits before building it.
+  const fields = {display_name: $("productDisplay").value.trim(), notes: $("productNotes").value.trim()};
+  if (fields.display_name !== productSaved.display_name || fields.notes !== productSaved.notes) {
+    await api("/api/products/" + encodeURIComponent(productCurrent), {
+      method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify(fields),
+    });
+    productSaved = fields;
+  }
+}
+
+$("refCopy").addEventListener("click", async () => {
+  try {
+    await saveFieldsFirst();
+    const data = await api("/api/products/" + encodeURIComponent(productCurrent) + "/reference-prompt?contents=" + $("refContents").value);
+    $("refPrompt").value = data.prompt;
+    try { await navigator.clipboard.writeText(data.prompt); toast("Đã copy prompt — dán vào ChatGPT kèm ảnh sản phẩm thật."); }
+    catch { $("refPrompt").classList.remove("hidden"); $("refPrompt").select(); toast("Hãy copy prompt trong ô bên dưới."); }
+  } catch (error) { $("refStatus").textContent = error.message; }
+});
+
+let refTimer = null;
+async function pollReferenceJob(quiet = false) {
+  clearTimeout(refTimer);
+  if (!productCurrent || !productDialog.open) return;
+  const slug = productCurrent;
+  try {
+    const job = await api("/api/products/" + encodeURIComponent(slug) + "/reference-sheet");
+    if (slug !== productCurrent) return;
+    $("refMuse").disabled = job.status === "running";
+    $("refStatus").textContent = job.status === "idle" ? "" : (job.message || job.status);
+    if (job.status === "running") refTimer = setTimeout(pollReferenceJob, 3000);
+    else if (job.status === "done" && !quiet) { await loadProductImages(); loadProducts(); }
+  } catch (error) { if (!quiet) $("refStatus").textContent = error.message; }
+}
+
+$("refMuse").addEventListener("click", async () => {
+  try {
+    await saveFieldsFirst();
+    await api("/api/products/" + encodeURIComponent(productCurrent) + "/reference-sheet?contents=" + $("refContents").value, {method: "POST"});
+    $("refStatus").textContent = "Đã gửi cho Muse…";
+    refTimer = setTimeout(pollReferenceJob, 3000);
+    $("refMuse").disabled = true;
+  } catch (error) { $("refStatus").textContent = error.message; }
+});

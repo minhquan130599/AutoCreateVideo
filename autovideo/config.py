@@ -59,8 +59,13 @@ DEFAULTS: dict[str, Any] = {
     "vs_video_duration": 15,
     "vs_muse_clip_seconds": 10,
     "vs_muse_mode": "block",
-    # True: skip the image stage; Muse makes the video straight from the product photos.
-    "skip_images": False,
+    # How the scene frames are made before the video:
+    #   product           no images, the video comes straight from the product photos
+    #   scenes            Muse draws each scene image (several turns)
+    #   storyboard        Muse draws ONE storyboard image with every scene, cut into panels
+    #   storyboard_manual you make the storyboard (e.g. in ChatGPT) from the copied prompt and upload it
+    "image_mode": "scenes",
+    "skip_images": False,  # = image_mode "product" (kept for older settings / VideoScript)
     "vs_num_scenes": 5,
     "vs_num_videos": 1,
     "vs_aspect_ratio": "9:16",
@@ -107,7 +112,15 @@ DEFAULTS: dict[str, Any] = {
 SYSTEM_KEYS = {"products_dir", "muse_accounts_dir", "account_max_chats", "videoscript_url",
                "dola_url", "dola_api_key"}
 SECRET_KEYS = ("vs_api_key", "dola_api_key")
+
+
+def looks_like_key(value: object) -> bool:
+    """An API key is a long token without spaces (a password autofilled by the browser is not)."""
+    text = str(value or "")
+    return len(text) >= 20 and not any(ch.isspace() for ch in text)
 DOLA_DURATIONS = (10, 15, 30)
+IMAGE_MODES = ("product", "scenes", "storyboard", "storyboard_manual")
+STORYBOARD_MODES = ("storyboard", "storyboard_manual")
 
 INT_KEYS = {k for k, v in DEFAULTS.items() if isinstance(v, int) and not isinstance(v, bool)}
 BOOL_KEYS = {k for k, v in DEFAULTS.items() if isinstance(v, bool)}
@@ -138,6 +151,11 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
     out["vs_muse_clip_seconds"] = max(3, min(10, out["vs_muse_clip_seconds"]))
     if out["vs_muse_mode"] not in ("block", "shot"):
         out["vs_muse_mode"] = "block"
+    if "image_mode" not in (data or {}):
+        out["image_mode"] = "product" if out["skip_images"] else "scenes"
+    if out["image_mode"] not in IMAGE_MODES:
+        out["image_mode"] = "scenes"
+    out["skip_images"] = out["image_mode"] == "product"
     if out["video_engine"] not in ("muse", "dola"):
         out["video_engine"] = "muse"
     if out["dola_duration"] not in DOLA_DURATIONS:

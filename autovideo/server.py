@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import json
 import shutil
 import subprocess
 import tempfile
@@ -14,7 +15,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
@@ -217,6 +218,7 @@ class ProductCreate(BaseModel):
 class ProductUpdate(BaseModel):
     display_name: str | None = None
     notes: str | None = None
+    packaging: str | None = None  # the seller's packaging (+ contents) description, used word for word
 
 
 def product_call(fn, *args):
@@ -244,7 +246,32 @@ async def create_product(body: ProductCreate, request: Request) -> dict[str, Any
 
 @app.patch("/api/products/{name}")
 async def update_product(name: str, body: ProductUpdate) -> dict[str, Any]:
-    return product_call(manager.products.update, name, body.display_name, body.notes)
+    return product_call(manager.products.update, name, body.display_name, body.notes, body.packaging)
+
+
+@app.get("/api/products/{name}/reference-prompt")
+async def product_reference_prompt(name: str, request: Request, contents: str = "auto") -> dict[str, Any]:
+    """Prompt for a clean product reference sheet (packaging front + side + components / finished dish),
+    e.g. for ChatGPT. contents: auto | components | finished | both."""
+    vi = settings_for(request)["vs_prompt_language"] != "en"
+    return {"prompt": product_call(manager.products.reference_prompt, name, vi, contents)}
+
+
+@app.get("/api/products/{name}/reference-sheet")
+async def product_reference_job(name: str) -> dict[str, Any]:
+    return manager.reference_job(name)
+
+
+@app.post("/api/products/{name}/reference-sheet", status_code=202)
+async def product_reference_sheet(name: str, request: Request, contents: str = "auto") -> dict[str, Any]:
+    """Muse draws the reference sheet from the product photos; the result becomes the ★ photo."""
+    vi = settings_for(request)["vs_prompt_language"] != "en"
+    try:
+        return manager.start_reference_sheet(name, vi, contents)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(404, "Không tìm thấy sản phẩm") from exc
 
 
 @app.get("/api/products/{name}/thumb")
@@ -369,6 +396,17 @@ async def create_task(body: StartRequest, request: Request) -> dict[str, Any]:
     return task_call(manager.get_task_slim, task["run"]["id"])
 
 
+@app.post("/api/tasks/{task_id}/variants/{variant_id}/storyboard")
+async def upload_variant_storyboard(task_id: str, variant_id: str, request: Request,
+                                    file: UploadFile = File(...)) -> dict[str, Any]:
+    """Storyboard made outside the tool (e.g. ChatGPT) for one video: it is cut into the scene
+    images and the video is made from it."""
+    data = await file.read(MAX_IMAGE_BYTES * 2 + 1)
+    if len(data) > MAX_IMAGE_BYTES * 2:
+        raise HTTPException(400, "Ảnh storyboard quá 30 MB")
+    return task_call(manager.upload_storyboard, task_id, variant_id, data, settings_for(request))
+
+
 @app.post("/api/tasks/{task_id}/retry")
 async def retry_task(task_id: str, request: Request) -> dict[str, Any]:
     task_call(manager.retry, task_id, settings_for(request))
@@ -424,6 +462,11 @@ _poster_lock = asyncio.Semaphore(2)
 
 
 def find_ffmpeg() -> str | None:
+    # A current build first: the anaconda one on PATH dates from 2013 (no faststart, odd scale rules).
+    winget = sorted((Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Packages")
+                    .glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"), reverse=True)
+    if winget:
+        return str(winget[0])
     found = shutil.which("ffmpeg")
     if found:
         return found
@@ -469,26 +512,114 @@ async def poster_for(video: Path) -> Path | None:
 
 
 async def warm_posters() -> None:
-    """Make missing posters in the background, so the library opens with them ready."""
+    """Make missing posters, then light previews (newest videos first), in the background,
+    so the library opens with them ready."""
     await asyncio.sleep(5)
     while True:
-        for item in manager.library.list():
-            path = manager.library.file_path(item)
-            if item["file_exists"] and path.suffix.lower() == ".mp4":
-                try:
-                    await poster_for(path.resolve())
-                except Exception:
-                    pass
+        videos = [manager.library.file_path(item).resolve() for item in manager.library.list()
+                  if item["file_exists"] and str(item.get("video_url") or "").lower().endswith(".mp4")]
+        for path in videos:
+            try:
+                await poster_for(path)
+            except Exception:
+                pass
+        for path in videos:
+            try:
+                await preview_for(path)
+            except Exception:
+                pass
         await asyncio.sleep(600)  # new videos are covered on the next pass or on first view
+
+
+# ---- video previews: Muse files are ~6-8 MB at 720p and often keep their index (moov) at the
+# end, so a browser had to fetch nearly the whole file before playing: slow through the
+# Tailscale/Cloudflare relay and on phones. The player gets a 480p copy with the index first;
+# downloads still use the original.
+PREVIEW_DIR = APP_ROOT / "cache" / "previews"
+_preview_lock = asyncio.Semaphore(1)
+_preview_pending: set[str] = set()
+_preview_tasks: set[asyncio.Task] = set()  # keeps background jobs referenced until done
+
+
+def _cache_key(video: Path) -> str:
+    stat = video.stat()
+    return hashlib.sha1(f"{video}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
+
+
+def _make_preview(video: Path, target: Path) -> bool:
+    temp = target.with_name(target.stem + ".part.mp4")
+    try:
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(video),
+                        "-vf", "scale=-2:'min(854,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                        "-maxrate", "1200k", "-bufsize", "2400k", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", str(temp)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                       | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+    except (OSError, subprocess.SubprocessError):
+        temp.unlink(missing_ok=True)
+        return False
+    if temp.is_file() and temp.stat().st_size:
+        temp.replace(target)
+        return True
+    temp.unlink(missing_ok=True)
+    return False
+
+
+async def preview_for(video: Path) -> Path | None:
+    """The cached preview of a video, made now if missing (one ffmpeg at a time)."""
+    preview = PREVIEW_DIR / f"{_cache_key(video)}.mp4"
+    if preview.is_file():
+        return preview
+    if not FFMPEG:
+        return None
+    async with _preview_lock:
+        if not preview.is_file():
+            PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+            if not await asyncio.to_thread(_make_preview, video, preview):
+                return None
+    return preview
+
+
+def send_video(path: Path, cache: str) -> FileResponse:
+    # FileResponse answers Range requests (play / seek without fetching the whole file).
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": cache})
+
+
+def output_video(file: str) -> Path:
+    root = OUTPUT_DIR.resolve()
+    video = (OUTPUT_DIR / file.removeprefix("/files/")).resolve()
+    if not video.is_relative_to(root) or video.suffix.lower() != ".mp4" or not video.is_file():
+        raise HTTPException(404)
+    return video
+
+
+@app.get("/api/preview")
+async def video_preview(file: str) -> FileResponse:
+    """Light 480p copy of an output video for the in-page player. Until it exists the original
+    is sent (with Range support) and the preview is made in the background."""
+    video = output_video(file)
+    preview = PREVIEW_DIR / f"{_cache_key(video)}.mp4"
+    if preview.is_file():
+        return send_video(preview, "private, max-age=2592000")
+    if FFMPEG and str(video) not in _preview_pending:
+        _preview_pending.add(str(video))
+
+        async def make() -> None:
+            try:
+                await preview_for(video)
+            finally:
+                _preview_pending.discard(str(video))
+        task = asyncio.get_running_loop().create_task(make())
+        _preview_tasks.add(task)
+        task.add_done_callback(_preview_tasks.discard)
+    return send_video(video, "no-store")
 
 
 @app.get("/api/poster")
 async def video_poster(file: str) -> FileResponse:
     """First frame of an output video (`file` = its /files/... url), cached on disk."""
-    root = OUTPUT_DIR.resolve()
-    video = (OUTPUT_DIR / file.removeprefix("/files/")).resolve()
-    if not video.is_relative_to(root) or video.suffix.lower() != ".mp4" or not video.is_file():
-        raise HTTPException(404)
+    video = output_video(file)
     poster = await poster_for(video)
     if poster is None:
         raise HTTPException(404, "Không tạo được ảnh bìa")
@@ -503,9 +634,21 @@ class LibraryUpdate(BaseModel):
     hashtags: list[str] | None = None
 
 
+# Trace fields the library page never shows (they stay in the database for debugging).
+LIBRARY_HIDDEN_FIELDS = ("key", "concept", "versions", "session_id", "script_path", "run_created_at")
+
+
 @app.get("/api/library")
-async def library_list() -> dict[str, Any]:
-    return {"items": manager.library.list(), "statuses": STATUSES}
+async def library_list(request: Request) -> Response:
+    """All library videos. The page re-asks every 15s: an ETag lets an unchanged list come
+    back as an empty 304 instead of ~130 KB each time (through the tunnel / on phones)."""
+    items = [{k: v for k, v in item.items() if k not in LIBRARY_HIDDEN_FIELDS} for item in manager.library.list()]
+    body = json.dumps({"items": items, "statuses": STATUSES}, ensure_ascii=False).encode()
+    etag = '"' + hashlib.sha1(body).hexdigest()[:20] + '"'
+    headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+    if etag in request.headers.get("if-none-match", ""):
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type="application/json", headers=headers)
 
 
 @app.patch("/api/library/{item_id}")
@@ -598,7 +741,7 @@ class ApiGZip:
     async def __call__(self, scope, receive, send) -> None:
         path = scope.get("path", "") if scope["type"] == "http" else ""
         if (path.startswith("/api/") and not path.endswith(("/file", "/download", "/thumb"))
-                and "/images/" not in path and path != "/api/poster"):
+                and "/images/" not in path and path not in ("/api/poster", "/api/preview")):
             await self.gzip(scope, receive, send)
         else:
             await self.app(scope, receive, send)

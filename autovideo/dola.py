@@ -28,12 +28,16 @@ def dola_rules(from_product: bool, vi: bool = True) -> str:
     """Rules added after the script's shot list (the same ones Muse gets)."""
     if vi:
         refs = ("Các ảnh đính kèm là ảnh chụp sản phẩm THẬT: giữ y hệt bao bì, nhãn, màu sắc, hình dạng và phần bên trong; "
-                "chỉ lấy sản phẩm, không chép nền, viền đen hay giao diện điện thoại của ảnh."
+                "chỉ lấy sản phẩm, không chép nền, viền đen hay giao diện điện thoại của ảnh; mô tả chữ khác ảnh "
+                "(màu, kết cấu) thì làm theo ảnh."
                 if from_product else
                 "Các ảnh đính kèm là khung hình mở đầu của từng cảnh theo đúng thứ tự (1A, 1B, 2, 3…): bám theo bố cục, "
                 "bối cảnh và giữ y hệt sản phẩm trong ảnh.")
         return "\n".join([
             refs,
+            "Bao bì chỉ có MỘT mẫu duy nhất, sao chép đúng ảnh bao bì (ảnh đầu tiên): cùng hình dạng, màu nắp/miệng túi, "
+            "màu nhãn, bố cục, logo; không thiết kế lại, không tự viết chữ mới, không đổi giữa các cảnh; mọi gói giống hệt "
+            "nhau. Nhãn ở khoảng cách vừa, không cận sát chữ. Bao bì trong ảnh không có nhãn thì giữ trơn, không tự thêm nhãn.",
             "Ánh sáng sáng rõ, sản phẩm luôn đúng màu thật; video toàn khung, không viền đen.",
             "Không lộ mặt người (chỉ bàn tay, cánh tay); không chữ trên màn hình, không mã QR, không mã vạch.",
             "Chuyển động chậm, mượt, đúng tốc độ thật; không vật nào tự xuất hiện, biến mất hay biến dạng.",
@@ -45,6 +49,9 @@ def dola_rules(from_product: bool, vi: bool = True) -> str:
             "setting and keep the product exactly as shown.")
     return "\n".join([
         refs,
+        "Exactly ONE packaging design, copied from the packaging photo (the first one): same shape, cap/zip color, label "
+        "colors, layout and logo; no redesign, no new text, no change between shots; every pack identical. Label at a "
+        "medium distance, never an extreme close-up of its text. Packaging with no label in the photos stays plain.",
         "Bright, clear lighting with the product in its true colors; full-frame video with no black bars.",
         "No visible faces (hands and arms only); no on-screen text, no QR codes, no barcodes.",
         "Slow, smooth, real-speed motion; nothing appears, vanishes or morphs.",

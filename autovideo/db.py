@@ -239,6 +239,7 @@ def task_summary(run: dict[str, Any]) -> dict[str, Any]:
         "queued": count("queued"),
         "failed": count("failed", "stopped")
                   + sum(1 for p in run.get("products", []) if p.get("stage") == "failed" and not p.get("variants")),
+        "waiting": count("need_storyboard"),
         "scripting": sum(1 for p in run.get("products", []) if p.get("stage") in ("script_queued", "script")),
     }
 

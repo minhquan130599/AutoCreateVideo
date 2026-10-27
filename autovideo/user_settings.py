@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .config import SYSTEM_KEYS, load_settings, normalize, save_settings
+from .config import SECRET_KEYS, SYSTEM_KEYS, load_settings, looks_like_key, normalize, save_settings
 from .db import Database, dumps, now
 
 
@@ -36,10 +36,17 @@ class SettingsStore:
         own = self._own(username)
         if own is None:
             return shared
-        return normalize({**shared, **{k: v for k, v in own.items() if k not in SYSTEM_KEYS}})
+        # An empty own API key means "use the shared one", not "no key".
+        return normalize({**shared, **{k: v for k, v in own.items()
+                                       if k not in SYSTEM_KEYS and not (k in SECRET_KEYS and not v)}})
 
     def save(self, username: str | None, data: dict[str, Any]) -> dict[str, Any]:
         merged = normalize(data)
+        for name in SECRET_KEYS:
+            # The browser's password manager filled the login password into the key box (an
+            # OpenCode key is a long token without spaces): never store such a value.
+            if merged.get(name) and not looks_like_key(merged.get(name)):
+                merged[name] = (self._own(username) or {}).get(name, "") if username else load_settings().get(name, "")
         shared = load_settings()
         # Shared keys go to settings.json (everyone sees the change), the rest to this user only.
         if any(shared.get(k) != merged[k] for k in SYSTEM_KEYS):

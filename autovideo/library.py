@@ -161,6 +161,15 @@ class Library:
         item["status_label"] = STATUSES.get(item["status"], item["status"])
         return item
 
+    def set_video_url(self, item_id: str, video_url: str) -> dict[str, Any]:
+        with self.database.connect() as db:
+            if not db.execute("UPDATE videos SET video_url = ? WHERE id = ? AND removed = 0", (video_url, item_id)).rowcount:
+                raise KeyError(item_id)
+        item = self.get(item_id)
+        item["status_label"] = STATUSES.get(item["status"], item["status"])
+        item["file_exists"] = self.file_path(item).is_file()
+        return item
+
     def record_download(self, item_id: str) -> None:
         with self.database.connect() as db:
             if not db.execute("UPDATE videos SET downloads = downloads + 1, last_download_at = ? "

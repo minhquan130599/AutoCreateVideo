@@ -7,13 +7,14 @@ photos deleted by hand disappear from the list.
 from __future__ import annotations
 
 import io
+import json
 import re
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
-from .config import load_settings
+from .config import OUTPUT_DIR, load_settings
 from .db import Database, now
 from .images import IMAGE_SUFFIXES, PREFERRED_PREFIXES, list_images
 
@@ -30,6 +31,12 @@ class ProductStore:
     def __init__(self, database: Database, root: Path | None = None) -> None:
         self.database = database
         self._root = root
+        with database.connect() as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(products)")}
+            if "packaging" not in columns:
+                # The seller's own description of the packaging (+ contents): VideoScript uses it word
+                # for word instead of guessing from photos (which merged a bag and a box into one).
+                db.execute("ALTER TABLE products ADD COLUMN packaging TEXT NOT NULL DEFAULT ''")
 
     def root(self) -> Path:
         return self._root or Path(load_settings()["products_dir"])
@@ -113,9 +120,11 @@ class ProductStore:
             "name": slug,
             "display_name": row["display_name"] or "",
             "notes": row["notes"] or "",
+            "packaging": row["packaging"] or "",
             "created_at": row["created_at"],
             "created_by": row["created_by"],
             "image_count": len(images),
+            "has_main": any(img["main"] for img in images),  # the packaging photo, sent first
             # ?v= changes when the main photo changes, so the browser refetches it.
             "thumb": f"/api/products/{slug}/thumb?v={first['file']}-{first['size']}" if first else None,
         }
@@ -156,10 +165,13 @@ class ProductStore:
                 (slug, display_name.strip()[:200], notes.strip()[:MAX_TEXT], now(), user, now()))
         return self.get(slug)
 
-    def update(self, slug: str, display_name: str | None = None, notes: str | None = None) -> dict[str, Any]:
+    def update(self, slug: str, display_name: str | None = None, notes: str | None = None,
+               packaging: str | None = None) -> dict[str, Any]:
         self.folder(slug)
         self.sync(slug)
         changes = {}
+        if packaging is not None:
+            changes["packaging"] = " ".join(packaging.split())[:1200]
         if display_name is not None:
             changes["display_name"] = display_name.strip()[:200]
         if notes is not None:
@@ -169,6 +181,116 @@ class ProductStore:
                 db.execute(f"UPDATE products SET {', '.join(f'{k} = ?' for k in changes)}, updated_at = ? "
                            "WHERE slug = ?", [*changes.values(), now(), slug])
         return self.get(slug)
+
+    def packaging(self, slug: str) -> str:
+        with self.database.connect() as db:
+            row = db.execute("SELECT packaging FROM products WHERE slug = ?", (slug,)).fetchone()
+        return (row[0] or "") if row else ""
+
+    def latest_analysis(self, slug: str) -> dict[str, Any]:
+        """VideoScript's analysis of the product from its most recent scripts (contents, finished
+        dish, right and wrong uses), or {} when no script was made yet."""
+        files = sorted(OUTPUT_DIR.glob(f"*/{slug}/scripts.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for path in files[:3]:
+            try:
+                analysis = (json.loads(path.read_text(encoding="utf-8")).get("data") or {}).get("product_analysis")
+            except (OSError, ValueError):
+                continue
+            if isinstance(analysis, dict):
+                return analysis
+        return {}
+
+    def reference_prompt(self, slug: str, vi: bool = True, contents: str = "auto") -> str:
+        """Prompt for ONE vertical 9:16 reference sheet of the product, made from the real photos: every
+        view the video tools need (packaging front, 3/4, back/side, opened) and what is inside —
+        components laid out apart and/or the finished dish — all copied from the photos, no description.
+
+        contents: "auto" | "components" | "finished" | "both"."""
+        product = self.get(slug)
+        analysis = self.latest_analysis(slug)
+        name = product["display_name"] or analysis.get("product_name") or slug.replace("_", " ")
+        text = lambda v: "; ".join(map(str, v)) if isinstance(v, list) else str(v or "")  # noqa: E731
+        clean = lambda v: v.strip().rstrip(".; ")  # noqa: E731
+        dish = clean(text(analysis.get("main_ingredient_or_dish")))
+        use = clean(text(analysis.get("intended_use")))
+        # Only the names of look-alikes ("Tôm khô hoặc khô mực: ..." -> "Tôm khô hoặc khô mực").
+        confuse = [clean(str(x).split(":")[0]) for x in (analysis.get("not_to_confuse_with") or [])][:4]
+        if contents not in ("components", "finished", "both"):
+            # Ready-to-eat products: the contents themselves are the finished product.
+            ready = re.search(r"sẵn ăn|ăn trực tiếp|không cần chế biến|ready[- ]to[- ]eat|eat (it )?straight", f"{use} {dish}", re.I)
+            contents = "components" if ready or not dish else "both"
+        show_components = contents in ("components", "both")
+        show_finished = contents in ("finished", "both") and bool(dish or use)
+
+        if vi:
+            bottom = []
+            if show_components:
+                bottom.append("phần sản phẩm bên trong đổ ra trên nền trắng: mỗi loại thành phần xếp TÁCH RIÊNG một nhúm nhỏ "
+                              "(chỉ một loại thì một nhúm gọn), kèm một miếng/viên cận cảnh macro thấy rõ bề mặt; đúng số loại, "
+                              "hình dạng, kích thước, màu, độ bóng và kết cấu như ảnh thật, không thêm hay bỏ loại nào")
+            if show_finished:
+                bottom.append(f"thành phẩm khi dùng đúng cách ({dish or use}) bày trong một bát/đĩa trắng trơn, thấy rõ phần "
+                              "sản phẩm trong món — làm từ ĐÚNG phần sản phẩm ở các hình phía trên (cùng hình dạng sợi/miếng, "
+                              "kích thước, màu), không thay bằng rau, nguyên liệu hay món khác trông tương tự")
+            lines = [
+                "Tạo MỘT ảnh duy nhất khung DỌC 9:16 (ví dụ 1080×1920 px) làm ẢNH THAM CHIẾU SẢN PHẨM cho AI tạo video. "
+                "Đưa các ảnh sản phẩm thật tôi gửi kèm vào làm ảnh tham chiếu và chép mọi chi tiết từ ảnh thật; "
+                "không tưởng tượng thêm, không làm đẹp, không đổi bất cứ chi tiết nào.",
+                f"Sản phẩm: {name}.",
+                "Nếu các ảnh có nhiều loại bao bì khác nhau (ví dụ túi và hộp), chỉ dùng MỘT loại xuất hiện rõ nhất ở ảnh "
+                "đầu tiên; không trộn hai loại bao bì thành một.",
+                "Bố cục từ trên xuống, nền trắng trơn kiểu studio, mọi thứ nằm trọn trong khung, không bị cắt mép:",
+                "1. Vùng trên (khoảng 45% chiều cao): bao bì nhìn thẳng chính diện mặt trước, đứng thẳng, to nhất trong ảnh, "
+                "thấy trọn từ đỉnh tới đáy; nhãn, logo, chữ rõ nét, đọc được, không bị lóa sáng hay che khuất.",
+                "2. Vùng giữa (khoảng 25%): hai hình nhỏ hơn đặt cạnh nhau — bên trái là cùng bao bì nhìn nghiêng 3/4 "
+                "(hoặc mặt sau nếu ảnh thật có mặt sau, không có thì mặt bên); bên phải là bao bì đã mở (miệng túi/nắp/hộp "
+                "mở) thấy sản phẩm bên trong đúng như lúc mở thật.",
+                "3. Vùng dưới (khoảng 30%): " + ("; bên cạnh là ".join(bottom) if bottom else
+                                                   "phần sản phẩm bên trong đổ ra một nhúm gọn và một miếng cận cảnh") + ".",
+                "Giữ đúng tỉ lệ kích thước thật giữa bao bì và từng miếng sản phẩm; cùng một ánh sáng cho mọi hình.",
+                "Sao chép CHÍNH XÁC bao bì: hình dạng, chất liệu, độ trong suốt, màu, logo, chữ và vị trí chữ; không thiết kế "
+                "lại, không đổi màu, không thêm chữ mới.",
+            ]
+            if confuse:
+                lines.append(f"Phần bên trong không được giống: {'; '.join(confuse)}.")
+            lines.append("Ánh sáng studio mềm đều, ảnh chân thực như chụp thật, nét căng, độ phân giải cao. Không chữ chú thích, "
+                         "không mũi tên, không số thứ tự, không khung viền, không tay hay người, không đạo cụ trang trí. Không mã "
+                         "QR, mã vạch (nếu bao bì có thì xoá, để trơn cùng màu bao bì).")
+            return "\n".join(lines)
+
+        bottom = []
+        if show_components:
+            bottom.append("the contents poured out on white: EACH component in its own small separate pile (a single kind: one "
+                          "neat pile), plus one piece in a macro close-up showing its surface; exact number of kinds, shape, "
+                          "size, color, gloss and texture of the real photos, nothing added or left out")
+        if show_finished:
+            bottom.append(f"the finished result when used the right way ({dish or use}) in a plain white bowl/plate, the "
+                          "product clearly visible in it — made from EXACTLY the product shown above (same strand/piece shape, "
+                          "size, color), never swapped for a similar-looking vegetable, ingredient or dish")
+        lines = [
+            "Create ONE single VERTICAL 9:16 image (e.g. 1080×1920 px) as a PRODUCT REFERENCE SHEET for AI video. Use the "
+            "real product photos I attach as references and copy every detail from them; imagine nothing, beautify nothing, "
+            "change nothing.",
+            f"Product: {name}.",
+            "If the photos show several packagings (e.g. a bag and a box), use only ONE — the one shown most clearly in the "
+            "first photo; never merge two packagings into one.",
+            "Layout from top to bottom, plain white studio background, everything fully inside the frame, nothing cropped:",
+            "1. Top area (about 45% of the height): the packaging straight front-on, upright, the largest item, fully visible "
+            "top to bottom; label, logo and text sharp and readable, no glare, nothing covering them.",
+            "2. Middle area (about 25%): two smaller views side by side — left, the same packaging at a 3/4 angle (or its back "
+            "if the photos show it, otherwise its side); right, the packaging opened (bag mouth/lid/box open) showing the "
+            "product inside exactly as when really opened.",
+            "3. Bottom area (about 30%): " + ("; next to it, ".join(bottom) if bottom else
+                                             "the contents poured out in a neat pile plus one piece in close-up") + ".",
+            "Keep the real size ratio between the packaging and each piece; the same lighting for every view.",
+            "Copy the packaging EXACTLY: shape, material, transparency, colors, logo, text and text positions; no redesign, "
+            "no recoloring, no new text.",
+        ]
+        if confuse:
+            lines.append(f"The contents must not look like: {'; '.join(confuse)}.")
+        lines.append("Soft even studio light, photorealistic, tack sharp, high resolution. No captions, arrows, numbers, frames, "
+                     "hands, people or decorative props. No QR codes or barcodes (remove them, keep that area plain).")
+        return "\n".join(lines)
 
     def fill_display_name(self, slug: str, name: str | None) -> None:
         """Use the name VideoScript read off the packaging when the user gave none."""

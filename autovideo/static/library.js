@@ -7,6 +7,9 @@ let libStatuses = {};
 let libView = "production";
 const libCardCache = new Map();
 const UNPOSTED = ["pending", "not_posted"];
+// Hundreds of videos on one page made it slow (cards, posters) on phones and through the tunnel.
+const LIB_PAGE_SIZE = 24;
+let libPage = 1;
 
 // ------------------------------------------------------------ tabs
 function showView(view) {
@@ -213,12 +216,41 @@ function statusCounts(items) {
     .map(([s, n]) => h("span", {class: "tag st-" + s}, n + " " + libStatuses[s].toLowerCase()));
 }
 
+function libPager(pages) {
+  if (pages <= 1) return [];
+  const go = (page) => {
+    libPage = page;
+    renderLibrary();
+    $("libSummary").scrollIntoView({behavior: "smooth", block: "start"});
+  };
+  const nums = [...new Set([1, libPage - 1, libPage, libPage + 1, pages])].filter((n) => n >= 1 && n <= pages).sort((a, b) => a - b);
+  const buttons = [];
+  nums.forEach((n, i) => {
+    if (i && n - nums[i - 1] > 1) buttons.push(h("span", {class: "gap"}, "…"));
+    buttons.push(h("button", {type: "button", class: n === libPage ? "active" : "", onclick: () => go(n)}, String(n)));
+  });
+  return [
+    h("button", {type: "button", disabled: libPage <= 1, onclick: () => go(libPage - 1)}, "‹ Trước"),
+    ...buttons,
+    h("button", {type: "button", disabled: libPage >= pages, onclick: () => go(libPage + 1)}, "Sau ›"),
+  ];
+}
+
 function renderLibrary() {
-  const items = filteredItems();
+  const all = filteredItems();
+  const pages = Math.max(1, Math.ceil(all.length / LIB_PAGE_SIZE));
+  libPage = Math.min(Math.max(1, libPage), pages);
+  const items = all.slice((libPage - 1) * LIB_PAGE_SIZE, libPage * LIB_PAGE_SIZE);
+  const allByDay = groupBy(all, (i) => i.date);
+  $("libPagerTop").replaceChildren(...libPager(pages));
+  $("libPager").replaceChildren(...libPager(pages));
+  $("libPageInfo").textContent = pages > 1
+    ? "Trang " + libPage + "/" + pages + " · video " + ((libPage - 1) * LIB_PAGE_SIZE + 1) + "–" + ((libPage - 1) * LIB_PAGE_SIZE + items.length) + " / " + all.length
+    : "";
   $("libEmpty").classList.toggle("hidden", libItems.length > 0);
-  const count = (s) => items.filter((i) => i.status === s).length;
+  const count = (s) => all.filter((i) => i.status === s).length;
   $("libSummary").replaceChildren(
-    h("div", {class: "stat"}, h("b", {}, items.length), "Video"),
+    h("div", {class: "stat"}, h("b", {}, all.length), "Video"),
     ...Object.entries(libStatuses).map(([s, label]) => h("div", {class: "stat st s-" + s}, h("b", {class: "st-" + s}, count(s)), label)));
 
   // Day -> product -> cards. Sections and cards are reused so a playing <video> keeps playing.
@@ -232,7 +264,8 @@ function renderLibrary() {
         h("div", {class: "lib-day-head"}, h("h2"), h("span")), h("div", {class: "lib-day-body"}));
     }
     section.querySelector(".lib-day-head h2").textContent = formatDay(day);
-    section.querySelector(".lib-day-head span").replaceChildren(dayItems.length + " video · ", ...statusCounts(dayItems));
+    const wholeDay = allByDay.get(day) || dayItems; // counts cover the whole day, not just this page
+    section.querySelector(".lib-day-head span").replaceChildren(wholeDay.length + " video · ", ...statusCounts(wholeDay));
     const body = section.querySelector(".lib-day-body");
     const byProduct = groupBy(dayItems, (i) => i.product);
     const groups = [...byProduct.keys()].sort().map((product) => {
@@ -253,6 +286,8 @@ function renderLibrary() {
     return section;
   });
   syncChildren(list, sections);
+  // A video playing on a card that is no longer shown (other page / filter) would keep downloading.
+  if (activePlayer && !document.body.contains(activePlayer.box)) activePlayer.stop();
 }
 
 // ------------------------------------------------------------ faulty video
@@ -330,8 +365,9 @@ $("errorLogCopy").addEventListener("click", async () => {
   catch { toast("Không copy được — hãy bôi đen và copy thủ công."); }
 });
 
-["libDate", "libStatus", "libProduct"].forEach((id) => $(id).addEventListener("change", renderLibrary));
-$("libSearch").addEventListener("input", renderLibrary);
+const refilter = () => { libPage = 1; renderLibrary(); };
+["libDate", "libStatus", "libProduct"].forEach((id) => $(id).addEventListener("change", refilter));
+$("libSearch").addEventListener("input", refilter);
 $("libReload").addEventListener("click", loadLibrary);
 
 // New videos land in the library while a run is going: refresh it in the background.
@@ -386,3 +422,4 @@ $("regenForm").addEventListener("submit", async (event) => {
     $("regenSave").disabled = false;
   }
 });
+

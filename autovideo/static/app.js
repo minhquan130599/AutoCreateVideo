@@ -61,7 +61,10 @@ function videoPlayer(url, {className = "player"} = {}) {
   box.append(poster, h("span", {class: "play-btn"}, "▶"));
   const start = () => {
     if (activePlayer && activePlayer.box !== box) activePlayer.stop();
-    const video = h("video", {src: url, controls: true, autoplay: true, playsinline: true, preload: "auto"});
+    // Light 480p copy for watching (the original 720p file is only for downloading).
+    const light = /^\/files\/.+\.mp4$/i.test(url) ? "/api/preview?file=" + encodeURIComponent(url) : url;
+    const video = h("video", {src: light, controls: true, autoplay: true, playsinline: true, preload: "auto"});
+    if (light !== url) video.addEventListener("error", () => { video.src = url; }, {once: true});
     box.replaceChildren(video);
     box.classList.add("playing");
     box.removeAttribute("role");
@@ -130,7 +133,8 @@ function updateEngineBox() {
     script + "s",
     (fieldValue("vs_num_scenes") || "?") + " cảnh",
     (fieldValue("vs_num_videos") || "?") + " kịch bản/SP",
-    fieldValue("skip_images") ? "không tạo ảnh" : "tạo ảnh trước (Muse)",
+    ({product: "không tạo ảnh", scenes: "ảnh từng cảnh (Muse)", storyboard: "storyboard (Muse)",
+      storyboard_manual: "storyboard tự làm (ChatGPT)"})[fieldValue("image_mode")] || "",
     (fieldValue("threads") || "?") + " video song song",
   ];
   $("settingsSummary").textContent = parts.join(" · ");
@@ -194,18 +198,24 @@ async function saveSettings() {
 
 function updateImageHint() {
   const scenes = Number(document.querySelector('[data-key="vs_num_scenes"]').value) || 5;
-  if (document.querySelector('[data-key="skip_images"]').checked) {
-    $("imageHint").textContent = "→ Chế độ không tạo ảnh: bỏ qua bước ảnh, Muse dựng video thẳng từ ảnh sản phẩm gốc.";
-  } else $("imageHint").textContent = "→ Mỗi kịch bản cần " + (scenes + 1) +
-    " ảnh (" + scenes + " cảnh + ảnh mở thùng 1B). Muse làm tối đa 4 ảnh/lượt, tool sẽ tự gửi tiếp cho đủ.";
+  const imageMode = document.querySelector('[data-key="image_mode"]').value;
+  $("imageHint").textContent = {
+    product: "→ Không tạo ảnh: video dựng thẳng từ ảnh sản phẩm gốc (nhanh nhưng bao bì dễ bị vẽ lại).",
+    scenes: "→ Muse vẽ " + (scenes + 1) + " ảnh cảnh (" + scenes + " cảnh + ảnh mở thùng 1B), tối đa 4 ảnh/lượt.",
+    storyboard: "→ Muse vẽ 1 ảnh storyboard gồm " + (scenes + 1) + " ô (mọi cảnh trong cùng 1 ảnh → bao bì giống nhau), tool tự cắt từng ô; chế độ theo khối gửi cả storyboard cho Muse.",
+    storyboard_manual: "→ Sau khi có kịch bản, mỗi video hiện nút Copy prompt storyboard: dán vào ChatGPT kèm ảnh sản phẩm (ảnh ★ đầu tiên), tải ảnh storyboard về rồi bấm Tải storyboard lên — tool làm tiếp video.",
+  }[imageMode] || "";
   const duration = Number(document.querySelector('[data-key="vs_video_duration"]').value) || 15;
   const clipSec = Number(document.querySelector('[data-key="vs_muse_clip_seconds"]').value) || 10;
   // Mirrors VideoScript: the video is cut into blocks of this length, each block is one
   // 10s Muse generation (used in full), the last shorter block keeps only its first seconds.
   const mode = document.querySelector('[data-key="vs_muse_mode"]').value;
   if (mode === "shot") {
-    $("clipHint").textContent = "→ " + scenes + " lượt tạo video/kịch bản (mỗi cảnh 1 lượt, bắt đầu từ đúng ảnh của cảnh đó; " +
-      "cảnh mở thùng neo cả ảnh 1A → 1B). Giữ sản phẩm sát ảnh nhất nhưng tốn lượt tạo hơn.";
+    // Mirrors VideoScript: scenes shorter than 5s are joined to their neighbour (a 2-3s
+    // generation only showed the start of its action and the next one repeated it).
+    const n = Math.max(1, Math.min(scenes, Math.round(duration / 7)));
+    $("clipHint").textContent = "→ khoảng " + n + " lượt tạo video/kịch bản, mỗi lượt 5–10s bắt đầu từ đúng ảnh cảnh của nó " +
+      "(cảnh ngắn hơn 5s được gộp với cảnh kế bên). Lượt sau không lặp lại hành động của lượt trước.";
     return;
   }
   const block = Math.min(10, Math.max(3, clipSec));
@@ -218,7 +228,7 @@ function updateImageHint() {
 
 document.querySelectorAll("[data-key]").forEach((el) => {
   el.addEventListener(el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input", () => {
-    if (["vs_num_scenes", "vs_video_duration", "vs_muse_clip_seconds", "vs_muse_mode", "skip_images"].includes(el.dataset.key)) updateImageHint();
+    if (["vs_num_scenes", "vs_video_duration", "vs_muse_clip_seconds", "vs_muse_mode", "image_mode"].includes(el.dataset.key)) updateImageHint();
     if (["threads", "account_max_chats"].includes(el.dataset.key)) renderAssign();
     updateEngineBox();
     scheduleSave();
@@ -266,6 +276,9 @@ function renderProducts() {
     const card = h("div", {class: "product" + (isSel ? " selected" : ""), title: product.display_name ? product.name + " — " + product.display_name : product.name},
       h("input", {type: "checkbox", checked: isSel, disabled: !product.image_count}),
       product.thumb ? h("img", {src: product.thumb, loading: "lazy", alt: ""}) : h("div", {class: "pname"}, "(không có ảnh)"),
+      product.image_count && !product.has_main
+        ? h("span", {class: "pwarn", title: "Chưa chọn ảnh bao bì ★: Muse sẽ tự vẽ bao bì, dễ sai mẫu mã và bị TikTok báo sản phẩm không đồng nhất. Bấm ✎ để chọn ảnh mặt trước bao bì làm ảnh chính."}, "⚠ thiếu ★ bao bì")
+        : null,
       h("div", {class: "pname", title: product.notes || product.name},
         (product.display_name || product.name) + " · " + product.image_count + " ảnh"),
       h("button", {type: "button", class: "product-edit", title: "Quản lý ảnh sản phẩm",
@@ -362,6 +375,11 @@ $("btnStart").addEventListener("click", async () => {
     ? {mode, count: Number($("randomCount").value) || 1}
     : {mode, products: [...selected]};
   if (mode === "manual" && !body.products.length) return toast("Hãy chọn ít nhất 1 sản phẩm.");
+  const noPack = (mode === "manual" ? body.products : [])
+    .map(name => products.find(p => p.name === name)).filter(p => p && p.image_count && !p.has_main);
+  if (noPack.length && !confirm("Các sản phẩm sau chưa có ảnh bao bì ★ (ảnh mặt trước bao bì rõ nét):\n• " +
+      noPack.map(p => p.display_name || p.name).join("\n• ") +
+      "\n\nThiếu ảnh này, Muse/Dola sẽ tự vẽ bao bì → dễ sai mẫu mã, TikTok báo \"sản phẩm không đồng nhất\".\nVẫn tạo task?")) return;
   clearTimeout(saveTimer);
   await saveSettings();
   $("btnStart").disabled = true;
@@ -383,33 +401,39 @@ const STAGE_TAG = {
   done: ["Hoàn tất", "ok"], partial: ["Xong một phần", "warn"], failed: ["Lỗi", "bad"],
   queued: ["Chờ luồng", "idle"], images: ["Đang tạo ảnh", "run"], video: ["Đang tạo video", "run"],
   stopped: ["Đã dừng", "warn"],
+  need_storyboard: ["Chờ storyboard", "warn"], waiting: ["Chờ storyboard", "warn"],
 };
 const tag = (stage) => {
   const [label, cls] = STAGE_TAG[stage] || [stage, "idle"];
   return h("span", {class: "tag " + cls}, label);
 };
 
-function variantSteps(variant) {
-  const noImages = Boolean(variant.skip_images);
-  const order = noImages ? ["script", "video", "done"] : ["script", "images1", "images2", "video", "done"];
+function variantSteps(variant, product) {
+  const source = (product && product.image_source) || (variant.skip_images ? "product" : "scenes");
+  const noImages = source === "product";
+  const board = source === "storyboard" || source === "storyboard_manual";
+  const order = noImages ? ["script", "video", "done"] : board ? ["script", "images1", "video", "done"]
+    : ["script", "images1", "images2", "video", "done"];
   let current;
-  if (variant.stage === "queued") current = noImages ? "video" : "images1";
+  if (variant.stage === "need_storyboard") current = "images1";
+  else if (variant.stage === "queued") current = noImages || (board && variant.images.length) ? "video" : "images1";
   else if (variant.stage === "images") current = variant.image_rounds > 1 ? "images2" : "images1";
   else if (variant.stage === "video") current = "video";
   else if (variant.stage === "done") current = "end";
   else current = noImages || variant.video ? "video" : variant.images.length >= variant.image_target ? "video"
-    : variant.image_rounds > 1 ? "images2" : "images1";
+    : board ? "images1" : variant.image_rounds > 1 ? "images2" : "images1";
   const failed = ["failed", "stopped"].includes(variant.stage);
   const idx = current === "end" ? order.length : order.indexOf(current);
   const labels = {
-    script: "Kịch bản", images1: "Ảnh lượt 1",
+    script: "Kịch bản", images1: board ? "Storyboard" : "Ảnh lượt 1",
     images2: "Ảnh lượt tiếp" + (variant.image_rounds > 1 ? " (" + (variant.image_rounds - 1) + ")" : ""),
     video: "Video", done: "Xong",
   };
   return h("div", {class: "steps"}, order.map((step, i) => {
     let cls = "stp";
     if (i < idx) cls += " done";
-    else if (i === idx) cls += failed ? " fail" : (variant.stage === "queued" ? "" : " active");
+    else if (i === idx) cls += failed ? " fail" : variant.stage === "need_storyboard" ? " wait"
+      : (variant.stage === "queued" ? "" : " active");
     return h("span", {class: cls}, labels[step]);
   }));
 }
@@ -418,7 +442,7 @@ const variantCache = new Map();
 function variantNode(run, product, variant) {
   const sig = JSON.stringify([variant.stage, variant.message, variant.images.length, variant.video,
     variant.error, variant.logs_count, variant.worker, variant.account_label, variant.engine,
-    (variant.clips || []).length, Boolean(variant.skip_images)]);
+    (variant.clips || []).length, Boolean(variant.skip_images), variant.storyboard, product.image_source]);
   const cached = variantCache.get(variant.id);
   if (cached && cached.sig === sig) return cached.node;
   stopPlayerIn(cached && cached.node);
@@ -443,12 +467,16 @@ function variantNode(run, product, variant) {
         variant.worker ? h("span", {class: "tag idle"}, "Luồng " + variant.worker + (variant.account_label ? " · " + variant.account_label : "")) : null,
         " ", tag(variant.stage))),
     variant.concept ? h("div", {class: "small muted"}, variant.concept) : null,
-    variantSteps(variant),
+    variantSteps(variant, product),
     h("div", {class: "vmsg"}, variant.message || ""),
     variant.skip_images ? h("div", {class: "small muted"}, "Không tạo ảnh — video tạo thẳng từ ảnh sản phẩm gốc") : null,
     variant.skip_images ? null : h("div", {class: "bar"}, h("i", {style: "width:" + Math.round(100 * Math.min(count, variant.image_target) / variant.image_target) + "%"})),
     variant.skip_images ? null : h("div", {class: "small muted"}, "Ảnh: " + count + "/" + variant.image_target),
     variant.skip_images ? null : thumbs,
+    variant.storyboard ? h("div", {class: "small muted"}, "Storyboard: ",
+      h("a", {href: variant.storyboard, target: "_blank"}, "xem ảnh gốc")) : null,
+    product.image_source === "storyboard_manual" && ["need_storyboard", "failed", "stopped", "done"].includes(variant.stage)
+      ? storyboardBox(run, product, variant) : null,
     variant.video ? videoPlayer(variant.video, {className: "player task-player"}) : null,
     variant.video ? h("a", {href: variant.video, download: ""}, "Tải video ↓") : null,
     (variant.clips || []).length ? h("div", {class: "small muted"}, "Clip cảnh Muse đã trả: ",
@@ -478,6 +506,54 @@ function logDetails(run, variant) {
     }
   });
   return box;
+}
+
+// Manual storyboard (e.g. ChatGPT): copy the prompt, attach the product photos, upload the result.
+function storyboardBox(run, product, variant) {
+  const status = h("span", {class: "small muted"});
+  const promptBox = h("textarea", {class: "sb-prompt hidden", rows: 6, readonly: true});
+  const input = h("input", {type: "file", accept: "image/jpeg,image/png,image/webp", hidden: true});
+  const photos = h("div", {class: "sb-photos"});
+  const done = variant.stage === "done";
+  const copy = h("button", {type: "button", class: "ghost small-btn", onclick: async () => {
+    try {
+      const data = await api("/api/tasks/" + encodeURIComponent(run.id) + "/variants/" + encodeURIComponent(variant.id));
+      if (!data.storyboard_prompt) throw new Error("Kịch bản này chưa có prompt storyboard (tạo lại kịch bản với VideoScript mới)");
+      promptBox.value = data.storyboard_prompt;
+      try { await navigator.clipboard.writeText(data.storyboard_prompt); toast("Đã copy prompt storyboard — dán vào ChatGPT kèm ảnh sản phẩm."); }
+      catch { promptBox.classList.remove("hidden"); promptBox.select(); toast("Không copy tự động được: hãy copy trong ô bên dưới."); }
+    } catch (error) { toast(error.message); }
+  }}, "📋 Copy prompt storyboard");
+  const upload = h("button", {type: "button", class: done ? "ghost small-btn" : "primary small-btn", onclick: () => input.click()},
+    done ? "⬆ Tải storyboard khác & làm lại video" : "⬆ Tải ảnh storyboard lên");
+  input.addEventListener("change", async () => {
+    const file = input.files[0];
+    input.value = "";
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file, file.name);
+    upload.disabled = true;
+    status.textContent = "Đang tải lên và cắt storyboard…";
+    try {
+      await api("/api/tasks/" + encodeURIComponent(run.id) + "/variants/" + encodeURIComponent(variant.id) + "/storyboard",
+        {method: "POST", body: form});
+      toast("Đã nhận storyboard — đang tạo video.");
+      refreshTasks();
+    } catch (error) { status.textContent = error.message; upload.disabled = false; }
+  });
+  api("/api/products/" + encodeURIComponent(product.name) + "/images").then((data) => {
+    photos.replaceChildren(...data.images.slice(0, 6).map((img) => h("a", {href: img.url, download: img.file, title: (img.main ? "★ " : "") + img.file},
+      h("img", {src: img.url, loading: "lazy", alt: img.file}), img.main ? h("span", {}, "★") : null)));
+  }).catch(() => {});
+  return h("div", {class: "sb-box"},
+    h("b", {}, done ? "Storyboard tự làm" : "Cần storyboard cho video này"),
+    h("ol", {class: "small"},
+      h("li", {}, "Bấm Copy prompt storyboard, dán vào ChatGPT."),
+      h("li", {}, "Đính kèm ảnh sản phẩm (ảnh ★ bao bì đầu tiên) — bấm ảnh dưới đây để tải về:"),
+      h("li", {}, "Tải ảnh storyboard ChatGPT trả về, rồi bấm Tải ảnh storyboard lên.")),
+    photos,
+    h("div", {class: "row-btns"}, copy, upload, status),
+    promptBox, input);
 }
 
 const productCache = new Map();
@@ -537,6 +613,7 @@ function taskStatusTag(task) {
   const s = task.summary || {};
   let [label, cls] = TASK_STATUS[task.running ? "running" : task.status] || [task.status, "idle"];
   if (!task.running && task.status === "finished" && s.failed) [label, cls] = [s.done ? "Xong, có lỗi" : "Lỗi", s.done ? "warn" : "bad"];
+  if (!task.running && s.waiting) [label, cls] = ["Chờ storyboard", "warn"];
   return h("span", {class: "tag " + cls}, label);
 }
 
@@ -584,7 +661,8 @@ function taskHead(task, open) {
         (s.products || 0) + " sản phẩm: " + names.slice(0, 4).join(", ") + (names.length > 4 ? " …" : "") +
         " · " + (s.done || 0) + "/" + (s.variants || 0) + " video" +
         (s.running ? " · " + s.running + " đang chạy" : "") + (s.queued ? " · " + s.queued + " chờ" : "") +
-        (s.scripting ? " · " + s.scripting + " đang viết kịch bản" : "") + (s.failed ? " · " + s.failed + " lỗi/dừng" : "")),
+        (s.scripting ? " · " + s.scripting + " đang viết kịch bản" : "") + (s.waiting ? " · " + s.waiting + " chờ storyboard" : "") +
+        (s.failed ? " · " + s.failed + " lỗi/dừng" : "")),
       h("div", {class: "bar thin"}, h("i", {style: "width:" + pct + "%"}))),
     actions);
 }

@@ -8,6 +8,7 @@ Tasks are saved in autovideo.db (tasks table) and kept as history.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import random
 import re
@@ -17,9 +18,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .config import OUTPUT_DIR, dola_duration, load_settings
+from PIL import Image
+
+from .config import OUTPUT_DIR, STORYBOARD_MODES, dola_duration, load_settings
 from .db import Database, task_summary, write_task
 from .images import shrink_copy
+from .storyboard import split_storyboard, storyboard_video_note
 from .library import Library
 from .products import ProductStore
 from .versions import code_versions
@@ -39,6 +43,18 @@ from .dola import dola_rules, generate_video as dola_generate
 from .videoscript import dola_prompt, extract_variants, generate_scripts
 
 FINAL_VARIANT = {"done", "failed", "stopped"}
+# (vi, en) — TikTok flags videos whose pack differs from the listing; same rule VideoScript now writes.
+PACKAGING_RULE = (
+    "Bao bì chỉ có MỘT mẫu duy nhất trong toàn video, sao chép đúng ảnh bao bì (ảnh đính kèm đầu tiên): cùng hình dạng, "
+    "chất liệu, màu nắp/miệng túi, màu nền nhãn, bố cục, logo và vị trí chữ; không thiết kế lại, không đổi màu, không tự "
+    "viết chữ mới, không đổi giữa các cảnh. Mọi gói trong thùng giống hệt nhau. Nhãn quay về máy ở khoảng cách vừa, "
+    "không cận cảnh sát vào chữ trên nhãn. Bao bì trong ảnh không có nhãn thì giữ trơn, không tự in tên, logo hay nhãn.",
+    "There is exactly ONE packaging design in the whole video, copied from the packaging photo (the first attachment): "
+    "same shape, material, cap/zip color, label background color, layout, logo and text positions; no redesign, no "
+    "recoloring, no new text, no change between shots. Every pack in the box is identical. Show the label from a medium "
+    "distance, never an extreme close-up of the label text. Packaging with no label in the photos stays plain: no "
+    "invented name, logo or label.",
+)
 SAVE_DELAY = 1.0  # seconds: progress of a running task is written at most this often
 
 
@@ -76,7 +92,8 @@ def fill_suffix(template: str, scene_count: int, duration: int) -> str:
                      .replace("{duration}", str(duration)))
 
 
-VARIANT_HEAVY_FIELDS = ("image_prompt", "video_prompt", "muse_reply", "logs")
+VARIANT_HEAVY_FIELDS = ("image_prompt", "video_prompt", "muse_reply", "logs", "storyboard_prompt")
+WAITING = {"need_storyboard"}  # waits for the user (a storyboard upload); not in flight
 
 
 def slim_run(run: dict[str, Any]) -> dict[str, Any]:
@@ -100,7 +117,7 @@ def interrupt(run: dict[str, Any], reason: str) -> bool:
             product.update(stage="failed", message=reason)
             changed = True
         for variant in product.get("variants", []):
-            if variant.get("stage") not in FINAL_VARIANT:
+            if variant.get("stage") not in FINAL_VARIANT | WAITING:
                 variant.update(stage="stopped", message=reason)
                 changed = True
     if run.get("status") == "running":
@@ -226,6 +243,7 @@ class TaskRunner:
         self.run["versions"] = code_versions()
         self.run["mode"] = {
             "skip_images": settings["skip_images"],
+            "image_mode": settings["image_mode"],
             "muse_mode": settings["vs_muse_mode"],
             "duration": settings["vs_video_duration"],
             "scenes": settings["vs_num_scenes"],
@@ -276,6 +294,18 @@ class TaskRunner:
             for _ in workers:
                 self._queue.put_nowait(None)
             await asyncio.gather(*workers)
+            while True:
+                # Storyboards uploaded while this task was running: their videos are queued now.
+                late = [(p, v) for p in run["products"] for v in p["variants"] if v["stage"] == "queued"]
+                if not late:
+                    break
+                self._queue = asyncio.Queue()
+                for job in late:
+                    self._queue.put_nowait(job)
+                workers = [asyncio.create_task(self._worker(w)) for w in self.workers]
+                for _ in workers:
+                    self._queue.put_nowait(None)
+                await asyncio.gather(*workers)
         except asyncio.CancelledError:
             cancelled = True
             interrupt(run, "Đã dừng")
@@ -303,7 +333,11 @@ class TaskRunner:
             return
         stages = [v["stage"] for v in variants]
         done = stages.count("done")
-        if all(s in FINAL_VARIANT for s in stages):
+        waiting = sum(s in WAITING for s in stages)
+        if waiting and all(s in FINAL_VARIANT | WAITING for s in stages):
+            product["stage"] = "waiting"
+            product["message"] = f"Chờ storyboard: {waiting} video · đã xong {done}/{len(stages)}"
+        elif all(s in FINAL_VARIANT for s in stages):
             product["stage"] = "done" if done == len(stages) else ("partial" if done else "failed")
             product["message"] = f"Hoàn tất {done}/{len(stages)} video"
         else:
@@ -354,7 +388,7 @@ class TaskRunner:
         )
         product["scripts_url"] = file_url(out_dir / "scripts.json")
         # Which images the Muse prompt was written for (see _produce_variant).
-        product["image_source"] = "product" if settings["skip_images"] else "scenes"
+        product["image_source"] = settings["image_mode"]  # product | scenes | storyboard | storyboard_manual
         product["product_name"] = (result.get("data") or {}).get("product_analysis", {}).get("product_name")
         self.manager.products.fill_display_name(product["name"], product["product_name"])
         for item in variants:
@@ -374,9 +408,12 @@ class TaskRunner:
                 "image_prompt": item["image_prompt"],
                 "video_prompt": item["video_prompt"],
                 "dola_prompt": item.get("dola_prompt") or "",
+                "storyboard_prompt": item.get("storyboard_prompt") or "",
+                "storyboard_frames": item.get("storyboard_frames") or [],
                 "script_seconds": settings["vs_video_duration"],
-                "stage": "queued",
-                "message": "Chờ luồng rảnh",
+                "stage": "need_storyboard" if settings["image_mode"] == "storyboard_manual" else "queued",
+                "message": ("Chờ bạn tạo storyboard (copy prompt sang ChatGPT) rồi tải ảnh lên"
+                            if settings["image_mode"] == "storyboard_manual" else "Chờ luồng rảnh"),
                 "images": [],
                 "image_rounds": 0,
                 "video": None,
@@ -407,7 +444,7 @@ class TaskRunner:
     def _muse_needed(self) -> bool:
         for product in self.run["products"]:
             if not product["variants"]:
-                if self.settings["video_engine"] == "muse" or not self.settings["skip_images"]:
+                if self.settings["video_engine"] == "muse" or self.settings["image_mode"] in ("scenes", "storyboard"):
                     return True
             if any(self._needs_muse(product, v) for v in product["variants"] if v["stage"] == "queued"):
                 return True
@@ -523,8 +560,15 @@ class TaskRunner:
         elif len(existing) >= target and all(p.exists() for p in existing):
             images = existing[:target]
             self.log(variant, f"Dùng lại {len(images)} ảnh đã tạo trước đó")
+        elif product.get("image_source") == "storyboard_manual":
+            raise RuntimeError("Chưa có storyboard: copy prompt storyboard sang ChatGPT rồi tải ảnh lên")
+        elif product.get("image_source") == "storyboard":
+            images = await self._produce_storyboard(connection, variant, product, session_id, vdir)
         else:
             images = await self._produce_images(connection, variant, product, session_id, img_dir)
+        storyboard = vdir / Path(variant["storyboard"]).name if variant.get("storyboard") else None
+        whole_storyboard = (storyboard is not None and storyboard.is_file() and not skip_images
+                            and settings["vs_muse_mode"] != "shot")
 
         # ---- video
         variant["stage"] = "video"
@@ -540,14 +584,26 @@ class TaskRunner:
         shutil.rmtree(send_dir, ignore_errors=True)
         # Attachment order matters: scene images 1A, 1B, 2..N are referenced by position
         # in the Muse prompt; in no-image mode only product photos are sent.
-        attachments = [
-            shrink_copy(path, send_dir / f"{i + 1:02d}.jpg")
-            for i, path in enumerate(refs if skip_images else images)
-        ]
+        if whole_storyboard:
+            # Every generation gets all images: the cut panels (sharp, numbered like the scene
+            # images in the prompt) plus the whole storyboard last, for the overall look.
+            attachments = [shrink_copy(path, send_dir / f"{i + 1:02d}.jpg") for i, path in enumerate(images)]
+            attachments.append(shrink_copy(storyboard, send_dir / f"{len(images) + 1:02d}_storyboard.jpg", max_dim=2048))
+        else:
+            attachments = [
+                shrink_copy(path, send_dir / f"{i + 1:02d}.jpg")
+                for i, path in enumerate(refs if skip_images else images)
+            ]
+        keys = [img.get("key") or str(i + 1) for i, img in enumerate(variant["images"])]
         prompt = (settings["video_prefix"].replace("{count}", str(len(attachments)))
+                  + (storyboard_video_note(keys, settings["vs_prompt_language"] != "en") + "\n\n"
+                     if whole_storyboard else "")
                   + variant["video_prompt"]
                   + fill_suffix(settings["video_suffix"], len(attachments),
                                 settings["vs_video_duration"]))
+        if "MỘT mẫu" not in prompt and "ONE packaging" not in prompt:
+            # Scripts written before the one-packaging rule (e.g. a video remade from the library).
+            prompt += "\n\n" + PACKAGING_RULE[settings["vs_prompt_language"] == "en"]
         finals = await self._produce_video(connection, variant, session_id, attachments, prompt, vdir)
         variant["video"] = file_url(finals[0])
         variant["videos"] = [file_url(v) for v in finals]
@@ -637,6 +693,10 @@ class TaskRunner:
             else:
                 message = (settings["video_retry_message"]
                            .replace("{duration}", str(target_seconds)))
+                # This message carries no files: every generation still gets all the images sent above.
+                message += (" Mỗi lượt tạo video đều gửi kèm TẤT CẢ ảnh đã đính kèm ở trên."
+                            if settings["vs_prompt_language"] != "en" else
+                            " Every video generation must include ALL the images attached above.")
                 files = []
                 self.log(variant, f"Chưa có video hoàn chỉnh, nhắn Muse làm tiếp (lần {attempt - 1})")
 
@@ -800,6 +860,45 @@ class TaskRunner:
             f"Phản hồi Muse: {(variant.get('muse_reply') or '')[-300:]}"
         )
 
+    async def _produce_storyboard(self, connection: MuseConnection, variant: dict[str, Any],
+                                  product: dict[str, Any], session_id: str, vdir: Path) -> list[Path]:
+        """Muse draws ONE storyboard with every scene frame; it is cut into the scene images."""
+        settings = self.settings
+        prompt = variant.get("storyboard_prompt") or ""
+        if not prompt:
+            raise RuntimeError("Kịch bản không có prompt storyboard (tạo lại kịch bản với VideoScript bản mới)")
+        variant.update(stage="images", images=[], image_rounds=1)
+        refs = self._product_refs(product, vdir / "refs")
+        self.log(variant, f"Gửi {len(refs)} ảnh sản phẩm + prompt storyboard lên Muse")
+
+        def progress(count: int, text: str) -> None:
+            variant["message"] = f"Muse đang vẽ storyboard… ({count} ảnh)"
+            if text:
+                variant["muse_reply"] = text[-800:]
+
+        found, reply = await send_and_collect_images(
+            connection, session_id=session_id, prompt=prompt, attachments=refs, known=set(), need=1,
+            timeout=settings["image_round_timeout"], idle_seconds=settings["image_idle_seconds"],
+            on_progress=progress, on_issue=lambda text: self.log(variant, text))
+        if reply:
+            variant["muse_reply"] = reply[-800:]
+        if not found:
+            raise RuntimeError(f"Muse không trả ảnh storyboard. Phản hồi Muse: {(reply or '')[-300:]}")
+        suffix = Path(MuseClient._image_filename_for(found[0], 0)).suffix or ".png"
+        path = await self._download(connection, "image", found[0], vdir / f"storyboard{suffix}")
+        return self._use_storyboard(variant, Path(path), vdir)
+
+    def _use_storyboard(self, variant: dict[str, Any], path: Path, vdir: Path) -> list[Path]:
+        keys = variant.get("storyboard_frames") or expected_keys(variant["image_target"])
+        img_dir = vdir / "images"
+        shutil.rmtree(img_dir, ignore_errors=True)
+        panels = split_storyboard(path, len(keys), img_dir, keys)
+        variant["storyboard"] = file_url(path)
+        variant["images"] = [{"url": file_url(p), "label": f"Ô {i + 1}", "key": k} for i, (p, k) in enumerate(zip(panels, keys))]
+        self.log(variant, f"Đã cắt storyboard thành {len(panels)} ảnh cảnh")
+        self.save()
+        return panels
+
     def _product_refs(self, product: dict[str, Any], refs_dir: Path) -> list[Path]:
         """First N product photos, shrunk, as Muse reference images."""
         photos = self.manager.products.image_paths(product["name"])
@@ -828,6 +927,7 @@ class TaskManager:
         self.library = library or Library(self.database)
         self.pool = AccountPool()
         self.runners: dict[str, TaskRunner] = {}
+        self.ref_jobs: dict[str, dict[str, Any]] = {}  # product -> Muse reference-sheet job
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         self._mark_interrupted()
         self.library.backfill_from_tasks(self._load_all())
@@ -876,6 +976,51 @@ class TaskManager:
     def _finished(self, runner: TaskRunner) -> None:
         if self.runners.get(runner.run["id"]) is runner:
             del self.runners[runner.run["id"]]
+        if runner.run.get("status") == "finished" and any(
+                v["stage"] == "queued" for p in runner.run["products"] for v in p["variants"]):
+            # A storyboard arrived just as the task was finishing: carry on with it.
+            again = TaskRunner(self, runner.run)
+            self.runners[runner.run["id"]] = again
+            again.start(runner.settings)
+
+    def upload_storyboard(self, task_id: str, variant_id: str, data: bytes, settings: dict[str, Any]) -> dict[str, Any]:
+        """A storyboard made outside (e.g. ChatGPT) for one video: cut it and make the video."""
+        runner = self.runners.get(task_id)
+        run = runner.run if runner is not None else self._load(task_id)
+        if run is None:
+            raise KeyError(task_id)
+        found = next(((p, v) for p in run["products"] for v in p["variants"] if v["id"] == variant_id), None)
+        if found is None:
+            raise KeyError(variant_id)
+        product, variant = found
+        if variant["stage"] in ("images", "video", "queued"):
+            raise RuntimeError("Video này đang được tạo, chờ xong rồi tải storyboard mới")
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                image.verify()
+                fmt = (image.format or "").upper()
+        except Exception:
+            raise ValueError("File tải lên không phải ảnh") from None
+        ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}.get(fmt)
+        if not ext:
+            raise ValueError("Chỉ nhận ảnh JPG, PNG, WEBP")
+        vdir = OUTPUT_DIR / run["id"] / safe_name(product["name"]) / f"v{variant['index']}"
+        vdir.mkdir(parents=True, exist_ok=True)
+        for old in vdir.glob("storyboard.*"):
+            old.unlink()
+        path = vdir / f"storyboard{ext}"
+        path.write_bytes(data)
+        helper = runner or TaskRunner(self, run)
+        helper._use_storyboard(variant, path, vdir)
+        variant.update(stage="queued", message="Đã có storyboard, chờ tạo video", error=None, video=None, videos=[])
+        helper.log(variant, "Đã tải storyboard lên")
+        if runner is None or not runner.running:
+            runner = TaskRunner(self, run)
+            self.runners[task_id] = runner
+            runner.start(settings)
+        else:
+            runner.save()
+        return self.get_task_slim(task_id)
 
     # ---- queries
     def list_tasks(self, limit: int = 30, offset: int = 0) -> dict[str, Any]:
@@ -989,6 +1134,53 @@ class TaskManager:
         runner.start(settings)
         return self.get_task(task_id)
 
+    # ---- product reference sheet made by Muse (one image: packaging front + side + contents)
+    def reference_job(self, slug: str) -> dict[str, Any]:
+        return dict(self.ref_jobs.get(slug) or {"status": "idle"})
+
+    def start_reference_sheet(self, slug: str, vi: bool = True, contents: str = "auto") -> dict[str, Any]:
+        if (self.ref_jobs.get(slug) or {}).get("status") == "running":
+            raise RuntimeError("Muse đang tạo ảnh tham chiếu cho sản phẩm này")
+        photos = self.products.image_paths(slug)
+        if not photos:
+            raise ValueError("Sản phẩm chưa có ảnh")
+        prompt = self.products.reference_prompt(slug, vi, contents)
+        self.ref_jobs[slug] = {"status": "running", "message": "Chờ tài khoản Muse rảnh", "started_at": now()}
+        asyncio.create_task(self._reference_sheet(slug, photos, prompt))
+        return self.reference_job(slug)
+
+    async def _reference_sheet(self, slug: str, photos: list[Path], prompt: str) -> None:
+        job = self.ref_jobs[slug]
+        account = connection = None
+        try:
+            account = await self.pool.acquire()
+            connection = MuseConnection(Path(account["state_dir"]))
+            job["message"] = f"Muse ({account['label']}) đang vẽ ảnh tham chiếu…"
+            send_dir = OUTPUT_DIR / "_reference" / safe_name(slug)
+            shutil.rmtree(send_dir, ignore_errors=True)
+            refs = [shrink_copy(p, send_dir / f"ref_{i + 1:02d}.jpg", max_dim=1600) for i, p in enumerate(photos[:6])]
+            settings = load_settings()
+            found, reply = await send_and_collect_images(
+                connection, session_id=str(uuid.uuid4()), prompt=prompt, attachments=refs, known=set(), need=1,
+                timeout=settings["image_round_timeout"], idle_seconds=settings["image_idle_seconds"],
+                on_progress=lambda count, text: None, on_issue=None)
+            if not found:
+                raise RuntimeError(f"Muse không trả ảnh. Phản hồi: {(reply or '')[-200:]}")
+            suffix = Path(MuseClient._image_filename_for(found[0], 0)).suffix or ".png"
+            folder = self.products.folder(slug)
+            target = folder / f"ref_sheet_{datetime.now():%Y%m%d-%H%M%S}{suffix}"
+            await TaskRunner._download(connection, "image", found[0], target)
+            self.products.set_main(slug, target.name)
+            job.update(status="done", message="Đã tạo ảnh tham chiếu và đặt làm ★ — kiểm tra lại nhãn cho đúng ảnh thật",
+                       file=target.name)
+        except Exception as exc:
+            job.update(status="failed", message=f"Lỗi: {exc}")
+        finally:
+            if connection is not None:
+                await connection.reset()
+            if account is not None:
+                await self.pool.release(account["id"])
+
     def regenerate(self, item: dict[str, Any], engine: str, redo_images: bool,
                    settings: dict[str, Any], user: str | None) -> dict[str, Any]:
         """New task that remakes one library video with Muse or Dola, reusing its script
@@ -1012,6 +1204,7 @@ class TaskManager:
         if (old_dir / "script.json").is_file():
             shutil.copy2(old_dir / "script.json", new_dir / "script.json")
         images = []
+        storyboard_url = None
         scenes = product.get("image_source") != "product"
         if scenes and not redo_images:
             # Keep the images already made: copied so the new task stands on its own.
@@ -1021,14 +1214,21 @@ class TaskManager:
                     (new_dir / "images").mkdir(exist_ok=True)
                     dst = Path(shutil.copy2(src, new_dir / "images" / src.name))
                     images.append({**image, "url": file_url(dst)})
+            if variant.get("storyboard") and (old_dir / Path(variant["storyboard"]).name).is_file():
+                storyboard_url = file_url(Path(shutil.copy2(old_dir / Path(variant["storyboard"]).name,
+                                                            new_dir / Path(variant["storyboard"]).name)))
         new_variant = {
             **{k: variant.get(k) for k in ("index", "title", "concept", "caption", "hashtags", "image_target",
-                                           "image_prompt", "video_prompt", "dola_prompt", "script_seconds")},
+                                           "image_prompt", "video_prompt", "dola_prompt", "script_seconds",
+                                           "storyboard_prompt", "storyboard_frames")},
+            "storyboard": storyboard_url,
             "id": uuid.uuid4().hex[:10],
             "engine": engine,
             "regenerated_from": item["id"],
-            "stage": "queued",
-            "message": "Chờ tạo lại",
+            "stage": ("need_storyboard" if product.get("image_source") == "storyboard_manual" and not images
+                      else "queued"),
+            "message": ("Tải storyboard mới lên để tạo lại" if product.get("image_source") == "storyboard_manual"
+                        and not images else "Chờ tạo lại"),
             "images": images,
             "image_rounds": 0,
             "video": None,
@@ -1063,7 +1263,8 @@ class TaskManager:
         self.runners[task_id] = runner
         # The regenerated video keeps the original script's image source and length.
         runner.start({**settings, "video_engine": engine, "threads": 1,
-                      "skip_images": product.get("image_source") == "product"})
+                      "skip_images": product.get("image_source") == "product",
+                      "image_mode": product.get("image_source") or "scenes"})
         return self.get_task(task_id)
 
     async def stop(self, task_id: str) -> dict[str, Any]:

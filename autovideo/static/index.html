@@ -55,7 +55,9 @@
     <button type="button" class="ghost" id="btnErrorLog">📄 Log video lỗi</button>
   </div>
   <div id="libSummary" class="summary"></div>
+  <div class="lib-pager-row"><span id="libPageInfo" class="muted"></span><div id="libPagerTop" class="pager"></div></div>
   <div id="libList"></div>
+  <div id="libPager" class="pager bottom"></div>
   <p id="libEmpty" class="empty hidden">Chưa có video nào. Video tạo xong sẽ tự xuất hiện ở đây.</p>
 </section>
 
@@ -100,7 +102,7 @@
       <p class="small" id="vsStatus"></p>
       <div class="form">
         <label>VideoScript URL<input data-key="videoscript_url"></label>
-        <label>API key OpenCode<input data-key="vs_api_key" type="password" autocomplete="off" placeholder="để trống = giữ key đã lưu"></label>
+        <label>API key OpenCode<input data-key="vs_api_key" type="password" autocomplete="new-password" data-lpignore="true" placeholder="để trống = giữ key đã lưu"></label>
         <div class="two">
           <label>Model<input data-key="vs_model"></label>
           <label>Max output tokens<input data-key="vs_max_tokens" type="number" min="2000" max="64000" step="1000"></label>
@@ -111,12 +113,18 @@
           <label>Số cảnh<input data-key="vs_num_scenes" type="number" min="2" max="12"></label>
         </div>
         <p class="small muted" id="imageHint"></p>
-        <label class="check"><input type="checkbox" data-key="skip_images"> Không tạo ảnh trước — tạo video thẳng từ ảnh sản phẩm gốc</label>
-        <p class="small muted">Khi bật: bỏ qua bước tạo 6 ảnh, gửi ảnh sản phẩm gốc (file tên bắt đầu bằng <code>ref</code>/<code>main</code> được ưu tiên) + prompt video từng clip. Nhanh hơn, ít lượt hơn; không có ảnh khung đầu cho từng cảnh.</p>
+        <label>Ảnh cảnh trước khi làm video
+          <select data-key="image_mode">
+            <option value="storyboard">Storyboard bằng Muse — 1 ảnh gồm mọi cảnh (giữ bao bì đồng nhất nhất)</option>
+            <option value="storyboard_manual">Storyboard tự làm (ChatGPT) — copy prompt, tải ảnh lên</option>
+            <option value="scenes">Từng ảnh cảnh bằng Muse (nhiều lượt)</option>
+            <option value="product">Không tạo ảnh — video thẳng từ ảnh sản phẩm</option>
+          </select>
+        </label>
         <label>Cách tạo video Muse
           <select data-key="vs_muse_mode">
             <option value="block">Theo khối 10s — ít lượt tạo (15–20s: 2 lượt)</option>
-            <option value="shot">Mỗi cảnh 1 lượt — giữ sản phẩm sát ảnh nhất, tốn lượt hơn</option>
+            <option value="shot">Theo cảnh — mỗi lượt 5–10s bắt đầu từ ảnh cảnh (cảnh ngắn được gộp)</option>
           </select>
         </label>
         <label>Tối đa giây lấy từ mỗi clip Muse (3–10)<input data-key="vs_muse_clip_seconds" type="number" min="3" max="10"></label>
@@ -171,7 +179,7 @@
           </div>
           <p class="small muted" id="dolaHint"></p>
           <label>Địa chỉ Dola <span class="muted">(dùng chung)</span><input data-key="dola_url" placeholder="http://127.0.0.1:8000"></label>
-          <label>API key Dola <span class="muted">(dùng chung)</span><input data-key="dola_api_key" type="password" autocomplete="off" placeholder="tạo trong dashboard Dola → API Keys"></label>
+          <label>API key Dola <span class="muted">(dùng chung)</span><input data-key="dola_api_key" type="password" autocomplete="new-password" data-lpignore="true" placeholder="tạo trong dashboard Dola → API Keys"></label>
         </div>
         <div class="two">
           <label>Số video song song / task<input data-key="threads" type="number" min="1" max="20"></label>
@@ -254,10 +262,28 @@
         <input id="productNotes" placeholder="vd: shop, giá, lưu ý khi quay…" maxlength="2000" autocomplete="off">
       </label>
     </div>
+    <div id="refSheetBox" class="ref-sheet">
+      <div><b>🧩 Ảnh tham chiếu sản phẩm</b> <span class="small muted">— 1 ảnh nền trắng: bao bì mặt trước + nghiêng + phần ruột; đặt ★ để mọi video chép đúng sản phẩm</span></div>
+      <label class="field inline small">Phần bên trong
+        <select id="refContents">
+          <option value="auto">Tự động (đồ ăn liền: thành phần; cần chế biến: thành phần + thành phẩm)</option>
+          <option value="components">Thành phần bên trong (mỗi loại tách riêng)</option>
+          <option value="finished">Thành phẩm khi dùng đúng cách</option>
+          <option value="both">Cả thành phần và thành phẩm</option>
+        </select>
+      </label>
+      <div class="row-btns">
+        <button type="button" class="ghost small-btn" id="refCopy">📋 Copy prompt (ChatGPT)</button>
+        <button type="button" class="ghost small-btn" id="refMuse">🎨 Muse tạo ảnh tham chiếu</button>
+        <span class="small muted" id="refStatus"></span>
+      </div>
+      <textarea id="refPrompt" class="sb-prompt hidden" rows="6" readonly></textarea>
+      <div class="small muted">Làm bằng ChatGPT: dán prompt, đính kèm ảnh sản phẩm thật, tải ảnh trả về rồi kéo thả vào ô bên dưới và bấm ★ ở ảnh đó. Nhớ so chữ/logo với ảnh thật trước khi dùng.</div>
+    </div>
     <div id="productDrop" class="dropzone" tabindex="0">
       <input id="productFiles" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
       <b>Kéo thả ảnh vào đây</b> hoặc <span class="link-like">bấm để chọn ảnh</span>
-      <div class="small muted">JPG, PNG, WEBP · tối đa 15 MB/ảnh · ảnh rõ bao bì nhất nên đặt làm ảnh chính ★</div>
+      <div class="small muted">JPG, PNG, WEBP · tối đa 15 MB/ảnh · bắt buộc có 1 ảnh chụp rõ mặt trước bao bì, đặt làm ★ ảnh bao bì</div>
     </div>
     <div id="productPending" class="photo-grid"></div>
     <div id="productImages" class="photo-grid"></div>
@@ -298,7 +324,7 @@
         <label><input type="radio" name="regenEngine" value="dola"> Dola (Seedance)</label>
       </div>
     </div>
-    <label class="check" id="regenImagesRow"><input type="checkbox" id="regenImages"> Tạo lại cả ảnh cảnh (bằng Muse)</label>
+    <label class="check" id="regenImagesRow"><input type="checkbox" id="regenImages"> Tạo lại cả ảnh cảnh / storyboard (Muse; storyboard tự làm thì tải ảnh mới lên)</label>
     <p class="small muted" id="regenHint"></p>
     <p id="regenError" class="verror"></p>
     <div class="modal-foot">

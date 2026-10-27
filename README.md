@@ -32,6 +32,17 @@ Dashboard tự động: **sản phẩm → kịch bản (VideoScript) → ảnh 
 - "Luồng viết kịch bản / task" giới hạn số lần gọi VideoScript cùng lúc trong một task.
 - Cấu hình (`settings.json`) dùng chung cho mọi người dùng; mỗi task chụp lại cấu hình lúc bấm tạo.
 
+## Ảnh cảnh trước khi làm video (⚙ Cài đặt → "Ảnh cảnh trước khi làm video")
+
+- **Storyboard bằng Muse** (khuyên dùng): Muse vẽ MỘT ảnh gồm mọi cảnh (lưới 3×2), nên bao bì giống nhau ở mọi
+  cảnh; tool tự cắt từng ô. Chế độ "theo khối 10s" gửi cả storyboard cho Muse (như làm tay), "mỗi cảnh 1 lượt"
+  gửi từng ô làm khung mở đầu của cảnh đó.
+- **Storyboard tự làm (ChatGPT)**: sau khi có kịch bản, mỗi video hiện nút **Copy prompt storyboard** + ảnh sản phẩm
+  để tải về; dán vào ChatGPT kèm ảnh (★ đầu tiên), tải ảnh trả về rồi bấm **Tải ảnh storyboard lên** — tool cắt
+  ảnh (tự nhận bố cục lưới) và làm tiếp video. Task chờ storyboard hiện trạng thái "Chờ storyboard".
+- **Từng ảnh cảnh bằng Muse** (cách cũ) hoặc **Không tạo ảnh** (video thẳng từ ảnh sản phẩm, dễ sai bao bì nhất).
+- Hook mở thùng: thùng không dán băng keo, vào cảnh là mở nắp ngay (không rạch/bóc băng keo).
+
 ## Muse hoặc Dola
 
 - "Công cụ tạo video" (phần ⚙ Cài đặt): **Muse** (chat Muse, dựng theo khối 10s) hoặc **Dola**

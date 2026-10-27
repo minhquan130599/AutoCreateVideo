@@ -10,7 +10,7 @@ import httpx
 from .images import data_url
 
 
-def build_payload(settings: dict[str, Any], images: list[Path]) -> dict[str, Any]:
+def build_payload(settings: dict[str, Any], images: list[Path], identity: str = "") -> dict[str, Any]:
     payload: dict[str, Any] = {
         "images": [
             {"imageBase64": data_url(path), "mimeType": "image/jpeg"}
@@ -44,6 +44,9 @@ def build_payload(settings: dict[str, Any], images: list[Path]) -> dict[str, Any
     # (only for requests made from this machine).
     if settings["vs_api_key"]:
         payload["apiKey"] = settings["vs_api_key"]
+    # No text description of the product's look in any prompt: the image / video tools copy the
+    # product from the original photos (descriptions like "red-brown glossy" made them drift).
+    payload["referenceOnly"] = True
     return payload
 
 
@@ -51,10 +54,11 @@ async def generate_scripts(
     settings: dict[str, Any],
     images: list[Path],
     on_tick: Callable[[int], None] | None = None,
+    identity: str = "",
 ) -> dict[str, Any]:
     """Start a VideoScript background job and poll it until it finishes."""
     base = settings["videoscript_url"].rstrip("/")
-    payload = await asyncio.to_thread(build_payload, settings, images)
+    payload = await asyncio.to_thread(build_payload, settings, images, identity)
     deadline = time.monotonic() + settings["vs_timeout"]
     async with httpx.AsyncClient(timeout=60) as client:
         try:
@@ -113,6 +117,8 @@ def extract_variants(result: dict[str, Any]) -> list[dict[str, Any]]:
             "image_prompt": image_prompt,
             "video_prompt": video_prompt,
             "dola_prompt": dola_prompt(video),
+            "storyboard_prompt": video.get("storyboard_prompt") or "",
+            "storyboard_frames": list(video.get("storyboard_frames") or []),
             "script": video,
         })
     return variants
