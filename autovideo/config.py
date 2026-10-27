@@ -55,6 +55,7 @@ DEFAULTS: dict[str, Any] = {
     "vs_protocol": "auto",
     "vs_max_tokens": 32000,
     "vs_background_option": "auto",
+    "vs_bright_only": False,  # only bright, fresh daylight settings
     "vs_custom_background": "",
     "vs_video_duration": 15,
     "vs_muse_clip_seconds": 10,

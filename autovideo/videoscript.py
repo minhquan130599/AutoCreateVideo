@@ -21,6 +21,7 @@ def build_payload(settings: dict[str, Any], images: list[Path], identity: str = 
         "protocol": settings["vs_protocol"],
         "maxTokens": settings["vs_max_tokens"],
         "backgroundOption": settings["vs_background_option"],
+        "brightOnly": settings["vs_bright_only"],
         "customBackground": settings["vs_custom_background"],
         "videoDuration": settings["vs_video_duration"],
         "museClipSeconds": settings["vs_muse_clip_seconds"],
