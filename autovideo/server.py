@@ -44,9 +44,31 @@ user_settings = SettingsStore(database)
 manager: TaskManager | None = None
 
 
+def _install_proactor_reset_filter() -> None:
+    """Suppress harmless Windows ProactorEventLoop WinError 10054 noise when browsers cancel 206 video streams."""
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+
+    def _handler(current_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        if (
+            isinstance(exc, ConnectionResetError)
+            and getattr(exc, "winerror", None) == 10054
+            and "_ProactorBasePipeTransport._call_connection_lost" in str(context.get("message", ""))
+        ):
+            return
+        if previous is not None:
+            previous(current_loop, context)
+        else:
+            current_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_handler)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global manager
+    _install_proactor_reset_filter()
     manager = TaskManager(database)
     warm = asyncio.create_task(warm_posters())
     try:
