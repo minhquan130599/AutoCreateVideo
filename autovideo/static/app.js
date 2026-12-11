@@ -103,8 +103,81 @@ function fillSettings() {
   });
   updateImageHint();
   updateEngineBox();
+  updateVoiceBox();
   renderAssign();
 }
+
+// ------------------------------------------------------------ voice-over (TTS)
+let voicesLoaded = false;
+function keepOption(select, value, label) {
+  // A saved value stays selectable even before (or without) the server's list.
+  if (value && ![...select.options].some((o) => o.value === value)) select.append(h("option", {value}, label || value));
+  select.value = value || "";
+}
+
+function updateVoiceBox() {
+  if (!voicesLoaded) {
+    // Until the server's list arrives, the saved choices must stay selected (or a save would clear them).
+    keepOption($("voiceStyle"), $("voiceStyle").value || settings.voice_style || "review");
+    keepOption($("voiceId"), $("voiceId").value || settings.voice_id);
+  }
+  const on = Boolean(fieldValue("voice_enabled"));
+  $("voiceFields").classList.toggle("hidden", !on);
+  $("voiceCustomRow").classList.toggle("hidden", fieldValue("voice_style") !== "custom");
+  if (on && !voicesLoaded) loadVoices();
+}
+
+async function loadVoices(force = false) {
+  if (voicesLoaded && !force) return;
+  voicesLoaded = true;
+  $("voiceStatus").replaceChildren(h("span", {class: "tag idle"}, "Đang kết nối…"));
+  try {
+    const data = await api("/api/voice/voices");
+    const styleSel = $("voiceStyle");
+    styleSel.replaceChildren(...data.styles.map((s) => h("option", {value: s.id}, s.label)),
+      h("option", {value: "custom"}, "Tự mô tả…"));
+    keepOption(styleSel, settings.voice_style || "review");
+    const voiceSel = $("voiceId");
+    voiceSel.replaceChildren(h("option", {value: ""}, "Giọng mặc định của server"),
+      ...data.voices.map((v) => h("option", {value: v.id}, v.label || v.id)));
+    keepOption(voiceSel, settings.voice_id, settings.voice_id + " (không thấy trên server)");
+    $("voiceCustomRow").classList.toggle("hidden", styleSel.value !== "custom");
+    $("voiceStatus").replaceChildren(data.online
+      ? h("span", {class: "tag ok"}, data.voices.length + " giọng")
+      : h("span", {class: "tag bad", title: data.error || ""}, "Không kết nối được server TTS"));
+    if (!data.online) voicesLoaded = false;
+  } catch (error) {
+    voicesLoaded = false;
+    $("voiceStatus").textContent = error.message;
+  }
+}
+
+$("voicePlay").addEventListener("click", async () => {
+  const button = $("voicePlay");
+  const text = $("voiceSample").value.trim();
+  if (!text) return toast("Nhập câu nghe thử.");
+  button.disabled = true;
+  button.textContent = "Đang tạo giọng…";
+  try {
+    const response = await fetch("/api/voice/preview", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({text, voice: fieldValue("voice_id"), temperature: Number(fieldValue("voice_temperature")),
+                            speed: Number(fieldValue("voice_speed"))}),
+    });
+    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || "HTTP " + response.status);
+    const audio = $("voiceAudio");
+    if (audio.src) URL.revokeObjectURL(audio.src);
+    audio.src = URL.createObjectURL(await response.blob());
+    audio.volume = Math.min(1, (Number(fieldValue("voice_volume")) || 100) / 100);
+    audio.classList.remove("hidden");
+    audio.play().catch(() => {});
+  } catch (error) {
+    toast("Không nghe thử được: " + error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "▶ Nghe thử";
+  }
+});
 
 // ------------------------------------------------------------ settings panel (collapsible) + Dola
 const fieldValue = (key) => {
@@ -136,7 +209,8 @@ function updateEngineBox() {
     ({product: "không tạo ảnh", scenes: "ảnh từng cảnh (Muse)", storyboard: "storyboard (Muse)",
       storyboard_manual: "storyboard tự làm (ChatGPT)"})[fieldValue("image_mode")] || "",
     (fieldValue("threads") || "?") + " video song song",
-  ];
+    fieldValue("voice_enabled") ? "lồng tiếng " + (fieldValue("voice_id") || "giọng mặc định") : "",
+  ].filter(Boolean);
   $("settingsSummary").textContent = parts.join(" · ");
   if (dola) loadDolaStatus();
 }
@@ -180,7 +254,8 @@ async function saveSettings() {
       : el.type === "number" ? Number(el.value) : el.value;
   });
   try {
-    const previousDirs = [settings.products_dir, settings.muse_accounts_dir, settings.videoscript_url, settings.dola_url];
+    const previousDirs = [settings.products_dir, settings.muse_accounts_dir, settings.videoscript_url, settings.dola_url,
+                          settings.voice_url];
     settings = await api("/api/settings", {
       method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
     });
@@ -190,6 +265,7 @@ async function saveSettings() {
     if (previousDirs[1] !== settings.muse_accounts_dir) loadAccounts();
     if (previousDirs[2] !== settings.videoscript_url) loadVsOptions();
     if (previousDirs[3] !== settings.dola_url || body.dola_api_key) loadDolaStatus(true);
+    if (previousDirs[4] !== settings.voice_url) { voicesLoaded = false; updateVoiceBox(); }
     renderAssign();
   } catch (error) {
     $("saveState").textContent = "Lỗi lưu: " + error.message;
@@ -230,6 +306,7 @@ document.querySelectorAll("[data-key]").forEach((el) => {
   el.addEventListener(el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input", () => {
     if (["vs_num_scenes", "vs_video_duration", "vs_muse_clip_seconds", "vs_muse_mode", "image_mode"].includes(el.dataset.key)) updateImageHint();
     if (["threads", "account_max_chats"].includes(el.dataset.key)) renderAssign();
+    if (["voice_enabled", "voice_style"].includes(el.dataset.key)) updateVoiceBox();
     updateEngineBox();
     scheduleSave();
   });
@@ -312,6 +389,14 @@ document.querySelectorAll('input[name="mode"]').forEach((el) => el.addEventListe
 }));
 
 // ------------------------------------------------------------ accounts
+/** MuseAI-API account statuses that keep an account out of the pool. */
+const ACCOUNT_STATUS = {
+  needs_login: "Cần đăng nhập lại",
+  pending_otp: "Đang chờ OTP",
+  logging_in: "Đang đăng nhập",
+  stored: "Chưa xác minh",
+};
+
 async function loadAccounts() {
   const data = await api("/api/accounts");
   accounts = data.accounts;
@@ -321,9 +406,12 @@ async function loadAccounts() {
     list.append(h("p", {class: "small muted"}, "Chưa có tài khoản. Đăng nhập Muse trong MuseAI-API trước."));
   }
   for (const account of accounts) {
+    // Why an account gets no tasks, in MuseAI-API's own terms (its status), with its last error on hover.
     const tag = account.usable ? h("span", {class: "tag ok"}, "Dùng được")
       : !account.enabled ? h("span", {class: "tag idle"}, "Đang tắt")
-      : h("span", {class: "tag bad"}, "Chưa đăng nhập");
+      : !account.has_session ? h("span", {class: "tag bad"}, "Chưa đăng nhập")
+      : h("span", {class: "tag bad", title: account.last_error || ""},
+        ACCOUNT_STATUS[account.status] || ("Chưa sẵn sàng (" + account.status + ")"));
     list.append(h("div", {class: "account"}, h("span", {}, account.label),
       h("span", {}, h("span", {class: "small muted", "data-busy": account.id}), " ", tag)));
   }
@@ -399,7 +487,7 @@ const STAGE_TAG = {
   script_queued: ["Chờ kịch bản", "idle"], script: ["Đang viết kịch bản", "run"],
   scripted: ["Đã có kịch bản", "run"], producing: ["Đang sản xuất", "run"],
   done: ["Hoàn tất", "ok"], partial: ["Xong một phần", "warn"], failed: ["Lỗi", "bad"],
-  queued: ["Chờ luồng", "idle"], images: ["Đang tạo ảnh", "run"], video: ["Đang tạo video", "run"],
+  queued: ["Chờ luồng", "idle"], images: ["Đang tạo ảnh", "run"], video: ["Đang tạo video", "run"], voice: ["Đang lồng tiếng", "run"],
   stopped: ["Đã dừng", "warn"],
   need_storyboard: ["Chờ storyboard", "warn"], waiting: ["Chờ storyboard", "warn"],
 };
@@ -459,7 +547,7 @@ function variantNode(run, product, variant) {
           h("img", {src: img.url, loading: "lazy", alt: img.label || ("Ảnh " + key)}))
       : h("div", {class: "ph"}, "Ảnh " + key));
   }
-  const node = h("div", {class: "variant"},
+  const node = h("div", {class: "variant" + (isFail(variant) ? " fail" : "")},
     h("div", {class: "vhead"},
       h("span", {class: "vtitle"}, variant.title),
       h("span", {},
@@ -556,26 +644,105 @@ function storyboardBox(run, product, variant) {
     promptBox, input);
 }
 
+// Variant groups used by the task filter and the product summaries.
+const isFail = (v) => v.stage === "failed" || v.stage === "stopped";
+const isActive = (v) => !["done", "failed", "stopped"].includes(v.stage);
+const isBusy = (v) => ["images", "video", "voice"].includes(v.stage);
+const isDone = (v) => v.stage === "done";
+const productFailed = (p) => p.stage === "failed" || p.variants.some(isFail);
+const TASK_FILTERS = {all: ["Tất cả", () => true], fail: ["Lỗi", isFail], active: ["Đang chạy", isActive], done: ["Xong", isDone]};
+const taskFilter = new Map(); // task id -> key of TASK_FILTERS
+
+// Products can be folded one by one; the choice is remembered in this browser.
+const productOpen = JSON.parse(localStorageGet("acv-product-open") || "{}");
+function setProductOpen(key, open) {
+  productOpen[key] = open;
+  const keys = Object.keys(productOpen);
+  if (keys.length > 400) keys.slice(0, keys.length - 400).forEach(k => delete productOpen[k]);
+  localStorageSet("acv-product-open", JSON.stringify(productOpen));
+}
+// Default: a small task shows everything; a big one only what needs a look (errors, work in progress).
+const productDefaultOpen = (product, many) => !many || productFailed(product) || product.variants.some(isBusy);
+const productIsOpen = (run, product, many) => {
+  const key = run.id + "/" + product.id;
+  return key in productOpen ? productOpen[key] : productDefaultOpen(product, many);
+};
+
 const productCache = new Map();
-function productNode(run, product) {
+function productNode(run, product, filter, many) {
   let entry = productCache.get(product.id);
   if (!entry) {
     entry = {head: h("div"), list: h("div")};
     entry.node = h("article", {class: "pcard"}, entry.head, entry.list);
     productCache.set(product.id, entry);
   }
+  const key = run.id + "/" + product.id;
+  // A filter shows its matches unfolded: that is what the user asked to see.
+  const open = filter !== "all" || productIsOpen(run, product, many);
+  const toggle = (event) => {
+    if (event.target.closest("a, button")) return;
+    if (event.type === "keydown") {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+    }
+    if (filter !== "all") return;
+    setProductOpen(key, !open);
+    renderTasks(taskState);
+  };
+  const v = product.variants;
+  const failed = v.filter(isFail).length;
+  const busy = v.filter(isActive).length;
   const display = productLabel(product.name, product.product_name);
   // replaceChildren() would render null as the text "null", so build via h().
   entry.head.replaceChildren(...h("div", {},
-    h("div", {class: "phead"},
-      h("h3", {}, display),
-      h("span", {}, product.scripts_url ? h("a", {href: product.scripts_url, target: "_blank", class: "small"}, "scripts.json") : null,
-        product.variants.some(v => v.video) ? [" · ", h("a", {href: "/api/tasks/" + encodeURIComponent(run.id) + "/download?product=" + encodeURIComponent(product.name), class: "small"}, "Tải video sản phẩm ⬇")] : null,
-        " ", tag(product.stage))),
-    h("div", {class: "pmsg"}, product.message || ""),
-    product.error ? h("div", {class: "verror"}, product.error) : null).childNodes);
-  syncChildren(entry.list, product.variants.map((variant) => variantNode(run, product, variant)));
+    h("div", {class: "phead", role: "button", tabindex: "0", "aria-expanded": String(open), onclick: toggle, onkeydown: toggle},
+      h("span", {class: "caret"}, open ? "▾" : "▸"),
+      h("h3", {title: display}, display),
+      h("span", {class: "pchips"},
+        v.length ? h("span", {class: "chip" + (v.every(isDone) ? " ok" : ""), title: "Video xong / tổng"}, "✓ " + v.filter(isDone).length + "/" + v.length) : null,
+        busy ? h("span", {class: "chip run", title: "Đang chạy / chờ"}, "● " + busy) : null,
+        failed ? h("span", {class: "chip bad", title: "Lỗi / dừng"}, "✗ " + failed) : null,
+        product.scripts_url ? h("a", {href: product.scripts_url, target: "_blank", class: "small"}, "scripts.json") : null,
+        v.some(x => x.video) ? h("a", {href: "/api/tasks/" + encodeURIComponent(run.id) + "/download?product=" + encodeURIComponent(product.name),
+          class: "small", title: "Tải video của sản phẩm này"}, "⬇") : null,
+        tag(product.stage))),
+    open && product.message ? h("div", {class: "pmsg"}, product.message) : null,
+    product.error ? h("div", {class: "verror perr"}, product.error) : null).childNodes);
+  entry.node.className = "pcard" + (open ? "" : " folded") + (productFailed(product) ? " has-fail" : "");
+  entry.list.classList.toggle("hidden", !open);
+  const shown = filter === "all" ? v : v.filter(TASK_FILTERS[filter][1]);
+  syncChildren(entry.list, open ? shown.map((variant) => variantNode(run, product, variant)) : []);
   return entry.node;
+}
+
+// Scroll to the next error of a task (cycling), with a short highlight.
+function nextError(entry) {
+  const targets = [...entry.products.querySelectorAll(".variant.fail, .perr")];
+  if (!targets.length) return toast("Không còn mục lỗi nào");
+  entry.errIdx = ((entry.errIdx ?? -1) + 1) % targets.length;
+  const el = targets[entry.errIdx];
+  el.scrollIntoView({behavior: "smooth", block: "center"});
+  el.classList.remove("flash");
+  void el.offsetWidth; // restart the animation
+  el.classList.add("flash");
+}
+
+// From the task header: open the task with only its errors listed, then go to the first one.
+async function jumpToError(taskId) {
+  taskFilter.set(taskId, "fail");
+  setOpen(taskId, true);
+  const entry = taskCache.get(taskId);
+  if (entry) entry.errIdx = -1;
+  renderTasks(taskState);
+  try { await refreshTasks(); } catch (error) { toast(error.message); }
+  const fresh = taskCache.get(taskId);
+  if (fresh) requestAnimationFrame(() => nextError(fresh));
+}
+
+function foldProducts(run, open) {
+  taskFilter.set(run.id, "all");
+  run.products.forEach(p => setProductOpen(run.id + "/" + p.id, open));
+  renderTasks(taskState);
 }
 
 function productLabel(slug, analysedName) {
@@ -657,12 +824,16 @@ function taskHead(task, open) {
         h("b", {}, "Task " + task.id), " ", taskStatusTag(task),
         h("span", {class: "muted small"}, " 👤 " + (task.created_by || "—") + " · " + fmtTime(task.created_at) +
           (task.finished_at && !task.running ? " → " + fmtTime(task.finished_at) : ""))),
-      h("div", {class: "task-meta small muted"},
-        (s.products || 0) + " sản phẩm: " + names.slice(0, 4).join(", ") + (names.length > 4 ? " …" : "") +
-        " · " + (s.done || 0) + "/" + (s.variants || 0) + " video" +
-        (s.running ? " · " + s.running + " đang chạy" : "") + (s.queued ? " · " + s.queued + " chờ" : "") +
-        (s.scripting ? " · " + s.scripting + " đang viết kịch bản" : "") + (s.waiting ? " · " + s.waiting + " chờ storyboard" : "") +
-        (s.failed ? " · " + s.failed + " lỗi/dừng" : "")),
+      h("div", {class: "task-meta"},
+        h("span", {class: "chip" + (s.variants && s.done === s.variants ? " ok" : "")}, "✓ " + (s.done || 0) + "/" + (s.variants || 0) + " video"),
+        s.running ? h("span", {class: "chip run"}, "● " + s.running + " đang chạy") : null,
+        s.scripting ? h("span", {class: "chip run"}, "✎ " + s.scripting + " viết kịch bản") : null,
+        s.queued ? h("span", {class: "chip"}, s.queued + " chờ") : null,
+        s.waiting ? h("span", {class: "chip warn"}, s.waiting + " chờ storyboard") : null,
+        s.failed ? h("button", {type: "button", class: "chip bad chip-btn", title: "Mở task và cuộn tới mục lỗi",
+          onclick: (e) => { e.stopPropagation(); jumpToError(task.id); }}, "⚠ " + s.failed + " lỗi/dừng — xem ›") : null),
+      h("div", {class: "task-names small muted", title: names.join(", ")},
+        (s.products || 0) + " sản phẩm: " + names.slice(0, 4).join(", ") + (names.length > 4 ? " +" + (names.length - 4) : "")),
       h("div", {class: "bar thin"}, h("i", {style: "width:" + pct + "%"}))),
     actions);
 }
@@ -682,17 +853,29 @@ function workerRow(workers) {
 function taskBody(entry, detail) {
   const run = detail.run;
   const variants = run.products.flatMap(p => p.variants);
-  const count = (fn) => variants.filter(fn).length;
-  const stats = h("div", {class: "summary"},
-    h("div", {class: "stat"}, h("b", {}, run.products.length), "Sản phẩm"),
-    h("div", {class: "stat"}, h("b", {}, variants.length), "Kịch bản / video"),
-    h("div", {class: "stat"}, h("b", {}, count(v => ["images", "video"].includes(v.stage))), "Đang chạy"),
-    h("div", {class: "stat"}, h("b", {}, count(v => v.stage === "done")), "Video xong"),
-    h("div", {class: "stat"}, h("b", {}, count(v => ["failed", "stopped"].includes(v.stage)) +
-      run.products.filter(p => p.stage === "failed" && !p.variants.length).length), "Lỗi / dừng"));
+  const counts = Object.fromEntries(Object.entries(TASK_FILTERS).map(([key, [, fn]]) => [key, variants.filter(fn).length]));
+  counts.fail += run.products.filter(p => p.stage === "failed" && !p.variants.some(isFail)).length;
+  let filter = taskFilter.get(run.id) || "all";
+  if (filter !== "all" && !counts[filter]) { filter = "all"; taskFilter.delete(run.id); } // e.g. errors re-run
+  const setFilter = (key) => { taskFilter.set(run.id, key); entry.errIdx = -1; renderTasks(taskState); };
+  // Filter (with counts) + quick actions: replaces the big stat boxes, one compact row.
+  const bar = h("div", {class: "tbar"},
+    h("span", {class: "small muted"}, run.products.length + " sản phẩm"),
+    h("div", {class: "seg", role: "tablist"}, Object.entries(TASK_FILTERS)
+      .filter(([key]) => key === "all" || counts[key])
+      .map(([key, [label]]) => h("button", {type: "button", role: "tab", "aria-selected": String(filter === key),
+        class: "seg-btn " + key + (filter === key ? " on" : ""), onclick: () => setFilter(key)}, label + " " + counts[key]))),
+    counts.fail ? h("button", {type: "button", class: "danger small-btn", title: "Cuộn tới mục lỗi tiếp theo",
+      onclick: () => { if (filter === "all") setFilter("fail"); requestAnimationFrame(() => nextError(entry)); }}, "↓ Tới lỗi tiếp") : null,
+    h("span", {class: "spacer"}),
+    run.products.length > 1 ? h("button", {type: "button", class: "link", onclick: () => foldProducts(run, true)}, "Mở tất cả") : null,
+    run.products.length > 1 ? h("button", {type: "button", class: "link", onclick: () => foldProducts(run, false)}, "Thu gọn tất cả") : null);
   const workers = workerRow(detail.workers);
-  entry.top.replaceChildren(...[workers, stats].filter(Boolean));
-  syncChildren(entry.products, run.products.map((product) => productNode(run, product)));
+  entry.top.replaceChildren(...[workers, bar].filter(Boolean));
+  const many = run.products.length > 3;
+  const shown = filter === "all" ? run.products : run.products.filter(p =>
+    p.variants.some(TASK_FILTERS[filter][1]) || (filter === "fail" && p.stage === "failed"));
+  syncChildren(entry.products, shown.map((product) => productNode(run, product, filter, many)));
 }
 
 function taskNode(task, index) {
@@ -702,13 +885,13 @@ function taskNode(task, index) {
     entry.body = h("div", {class: "task-body"}, entry.top, entry.products);
     entry.node = h("section", {class: "task"}, entry.headBox, entry.body);
     entry.headBox.addEventListener("click", (event) => {
-      if (event.target.closest(".task-actions")) return;
+      if (event.target.closest(".task-actions, .chip-btn")) return;
       setOpen(entry.task.id, !isOpen(entry.task, entry.index));
       renderTasks(taskState);
       if (isOpen(entry.task, entry.index)) refreshTasks().catch((error) => toast(error.message));
     });
     entry.headBox.addEventListener("keydown", (event) => {
-      if ((event.key === "Enter" || event.key === " ") && !event.target.closest(".task-actions")) {
+      if ((event.key === "Enter" || event.key === " ") && !event.target.closest(".task-actions, .chip-btn")) {
         event.preventDefault();
         entry.headBox.click();
       }

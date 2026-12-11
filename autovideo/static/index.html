@@ -179,8 +179,36 @@
             </label>
           </div>
           <p class="small muted" id="dolaHint"></p>
-          <label>Địa chỉ Dola <span class="muted">(dùng chung)</span><input data-key="dola_url" placeholder="http://127.0.0.1:8000"></label>
+          <label>Địa chỉ Dola <span class="muted">(dùng chung)</span><input data-key="dola_url" placeholder="http://127.0.0.1:47700"></label>
           <label>API key Dola <span class="muted">(dùng chung)</span><input data-key="dola_api_key" type="password" autocomplete="new-password" data-lpignore="true" placeholder="tạo trong dashboard Dola → API Keys"></label>
+        </div>
+        <div class="dola-box voice-box">
+          <div class="row-between">
+            <label class="check"><input type="checkbox" data-key="voice_enabled"> <strong class="small">Lồng tiếng (TTS)</strong></label>
+            <span class="small" id="voiceStatus"></span>
+          </div>
+          <p class="small muted">Khi bật: kịch bản viết thêm lời thoại theo phong cách đã chọn (an toàn với chính sách TikTok, YouTube, Facebook); video xong sẽ tắt tiếng gốc và đọc lời thoại bằng giọng TTS. Bản gốc không lồng tiếng vẫn được giữ.</p>
+          <div id="voiceFields">
+            <div class="two">
+              <label>Phong cách lời thoại<select data-key="voice_style" id="voiceStyle"><option value="review">Review chân thực</option></select></label>
+              <label>Giọng đọc<select data-key="voice_id" id="voiceId"><option value="">Giọng mặc định của server</option></select></label>
+            </div>
+            <label id="voiceCustomRow">Phong cách tự mô tả<textarea data-key="voice_style_custom" rows="2" placeholder="VD: giọng chị bán hàng miền Tây vui vẻ, xưng em gọi cả nhà"></textarea></label>
+            <div class="two">
+              <label>Tốc độ đọc (%)<input data-key="voice_speed" type="number" min="70" max="150" step="5"></label>
+              <label title="temperature ×100: thấp = đều, ổn định; cao = biểu cảm hơn">Độ biến hoá giọng<input data-key="voice_temperature" type="number" min="10" max="200" step="5"></label>
+            </div>
+            <div class="two">
+              <label>Âm lượng giọng (%)<input data-key="voice_volume" type="number" min="10" max="300" step="10"></label>
+              <label title="0 = tắt hẳn tiếng gốc của video">Giữ tiếng gốc (%)<input data-key="voice_original_volume" type="number" min="0" max="100" step="5"></label>
+            </div>
+            <label>Câu nghe thử<input id="voiceSample" value="Mở hộp ra là thấy liền, giòn rụm thơm lừng, ăn một miếng là mê luôn!"></label>
+            <div class="row-between">
+              <button type="button" id="voicePlay">▶ Nghe thử</button>
+              <audio id="voiceAudio" controls class="voice-audio hidden"></audio>
+            </div>
+            <label>Địa chỉ server TTS <span class="muted">(dùng chung)</span><input data-key="voice_url" placeholder="http://192.168.110.113:8002"></label>
+          </div>
         </div>
         <div class="two">
           <label>Số video song song / task<input data-key="threads" type="number" min="1" max="20"></label>

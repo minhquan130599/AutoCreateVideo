@@ -18,7 +18,7 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from .auth import SESSION_COOKIE, SESSION_TTL, AuthStore
@@ -36,6 +36,7 @@ from .engine import TaskManager, load_accounts, safe_name
 from .library import STATUSES
 from .products import MAX_IMAGE_BYTES
 from .user_settings import SettingsStore
+from .voiceover import STYLES as VOICE_STYLES, VoiceError, find_ffmpeg, list_voices, speak
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 database = Database()
@@ -461,22 +462,6 @@ POSTER_DIR = APP_ROOT / "cache" / "posters"
 _poster_lock = asyncio.Semaphore(2)
 
 
-def find_ffmpeg() -> str | None:
-    # A current build first: the anaconda one on PATH dates from 2013 (no faststart, odd scale rules).
-    winget = sorted((Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Packages")
-                    .glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"), reverse=True)
-    if winget:
-        return str(winget[0])
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    for candidate in (Path.home() / "anaconda3" / "Scripts" / "ffmpeg.exe",
-                      Path.home() / "anaconda3" / "Library" / "bin" / "ffmpeg.exe"):
-        if candidate.is_file():
-            return str(candidate)
-    return None
-
-
 FFMPEG = find_ffmpeg()
 
 
@@ -706,6 +691,46 @@ async def dola_status(request: Request) -> dict[str, Any]:
             "pending": health.get("pending_tasks"), "key_set": bool(settings.get("dola_api_key"))}
 
 
+# ---- voice-over (VieNeu TTS server on the LAN)
+@app.get("/api/voice/voices")
+async def voice_voices(request: Request) -> dict[str, Any]:
+    """Voices of the TTS server plus the script styles, for the settings panel."""
+    settings = settings_for(request)
+    styles = [{"id": key, "label": label} for key, (label, _) in VOICE_STYLES.items()]
+    try:
+        voices = await list_voices(settings)
+    except VoiceError as exc:
+        return {"online": False, "error": str(exc), "voices": [], "styles": styles}
+    return {"online": True, "voices": voices, "styles": styles}
+
+
+class VoicePreview(BaseModel):
+    text: str = Field(default="Xin chào, đây là giọng đọc thử cho video của bạn.", min_length=1, max_length=500)
+    voice: str | None = None
+    temperature: int | None = None  # x100
+    speed: int | None = None        # %
+
+
+@app.post("/api/voice/preview")
+async def voice_preview(body: VoicePreview, request: Request) -> Response:
+    """A short sample of a voice (WAV), with the chosen speed applied like in the videos."""
+    settings = settings_for(request)
+    temperature = (body.temperature if body.temperature is not None else settings["voice_temperature"]) / 100
+    try:
+        data = await speak(settings, body.text, voice=body.voice if body.voice is not None else settings["voice_id"],
+                           temperature=max(0.1, min(2.0, temperature)))
+    except VoiceError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    speed = max(70, min(150, body.speed if body.speed is not None else settings["voice_speed"])) / 100
+    if abs(speed - 1) > 0.01 and FFMPEG:
+        result = await asyncio.to_thread(
+            subprocess.run, [FFMPEG, "-loglevel", "error", "-i", "pipe:0", "-af", f"atempo={speed:.2f}", "-f", "wav", "pipe:1"],
+            input=data, capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode == 0 and result.stdout:
+            data = result.stdout
+    return Response(data, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/library/{item_id}/file")
 async def library_file(item_id: str) -> FileResponse:
     try:
@@ -759,7 +784,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="AutoCreateVideo dashboard")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8790)
+    parser.add_argument("--port", type=int, default=47790)
     args = parser.parse_args()
     print(f"AutoCreateVideo: http://{args.host}:{args.port}")
     uvicorn.run(app, host=args.host, port=args.port)

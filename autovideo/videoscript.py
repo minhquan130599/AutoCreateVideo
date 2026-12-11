@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 import httpx
 
+from .voiceover import style_text
 from .images import data_url
 
 
@@ -48,6 +49,9 @@ def build_payload(settings: dict[str, Any], images: list[Path], identity: str = 
     # No text description of the product's look in any prompt: the image / video tools copy the
     # product from the original photos (descriptions like "red-brown glossy" made them drift).
     payload["referenceOnly"] = True
+    if settings.get("voice_enabled"):
+        # Spoken lines with their seconds, read later by the TTS voice over the finished video.
+        payload["voiceover"] = {"style": style_text(settings), "key": settings.get("voice_style") or "review"}
     return payload
 
 
@@ -120,6 +124,7 @@ def extract_variants(result: dict[str, Any]) -> list[dict[str, Any]]:
             "dola_prompt": dola_prompt(video),
             "storyboard_prompt": video.get("storyboard_prompt") or "",
             "storyboard_frames": list(video.get("storyboard_frames") or []),
+            "voiceover": video.get("voiceover") or None,
             "script": video,
         })
     return variants

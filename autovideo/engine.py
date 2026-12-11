@@ -40,6 +40,7 @@ from .muse_flow import (
     video_name,
 )
 from .dola import dola_rules, generate_video as dola_generate
+from .voiceover import FFMPEG, clean_lines as voice_lines, dub_video
 from .videoscript import dola_prompt, extract_variants, generate_scripts
 
 FINAL_VARIANT = {"done", "failed", "stopped"}
@@ -130,7 +131,12 @@ def interrupt(run: dict[str, Any], reason: str) -> bool:
 # ---------------------------------------------------------------- accounts
 
 def load_accounts(accounts_dir: Path) -> list[dict[str, Any]]:
-    """Muse accounts managed by MuseAI-API (accounts.json + one session dir each)."""
+    """Muse accounts managed by MuseAI-API (accounts.json + one session dir each).
+
+    An account is usable only when MuseAI-API reports it "ready". A cookies.json file alone is
+    not enough: an expired session ("needs_login") or an unfinished login ("pending_otp") keeps
+    its old cookies, and handing tasks to those accounts made every one of them fail.
+    """
     try:
         records = json.loads((accounts_dir / "accounts.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -142,12 +148,17 @@ def load_accounts(accounts_dir: Path) -> list[dict[str, Any]]:
             continue
         state_dir = accounts_dir / account_id
         has_session = (state_dir / "cookies.json").exists()
+        # Records written before MuseAI-API tracked a status have none: the session file decides.
+        status = record.get("status")
+        ready = status is None or status == "ready"
         accounts.append({
             "id": account_id,
             "label": record.get("label") or record.get("email") or account_id[:8],
             "enabled": bool(record.get("enabled", True)),
             "has_session": has_session,
-            "usable": bool(record.get("enabled", True)) and has_session,
+            "status": status,
+            "last_error": record.get("last_error"),
+            "usable": bool(record.get("enabled", True)) and has_session and ready,
             "state_dir": str(state_dir),
         })
     return accounts
@@ -576,6 +587,7 @@ class TaskRunner:
             # The Muse chat is no longer needed: free it for other videos while Dola renders.
             await self._release_muse(worker)
             finals = await self._produce_video_dola(variant, product, refs if skip_images else images, vdir, skip_images)
+            finals = await self._voiceover(variant, finals, vdir)
             variant.update(video=file_url(finals[0]), videos=[file_url(v) for v in finals],
                            stage="done", finished_at=now(), account_label="Dola")
             self.log(variant, "Hoàn tất: video Dola")
@@ -605,12 +617,43 @@ class TaskRunner:
             # Scripts written before the one-packaging rule (e.g. a video remade from the library).
             prompt += "\n\n" + PACKAGING_RULE[settings["vs_prompt_language"] == "en"]
         finals = await self._produce_video(connection, variant, session_id, attachments, prompt, vdir)
+        await self._release_muse(worker)  # the voice-over needs no Muse chat
+        finals = await self._voiceover(variant, finals, vdir)
         variant["video"] = file_url(finals[0])
         variant["videos"] = [file_url(v) for v in finals]
         variant["stage"] = "done"
         variant["finished_at"] = now()
         self.log(variant, f"Hoàn tất: {len(finals)} video hoàn chỉnh")
         self.manager.library.add_from_variant(self.run, product, variant)
+
+    async def _voiceover(self, variant: dict[str, Any], finals: list[Path], vdir: Path) -> list[Path]:
+        """Voice-over on the main video when it is on: the TTS voice reads the script's lines over the
+        muted video. The original is kept next to it; any failure keeps the video without voice."""
+        settings = self.settings
+        if not settings.get("voice_enabled") or not finals:
+            return finals
+        lines = variant.get("voiceover")
+        if not lines:
+            try:  # remade from the library: read the lines from the saved script
+                lines = json.loads((vdir / "script.json").read_text(encoding="utf-8")).get("voiceover")
+            except (OSError, ValueError, AttributeError):
+                lines = None
+        if not voice_lines(lines):
+            self.log(variant, "Lồng tiếng: kịch bản không có lời thoại (tạo khi chưa bật lồng tiếng) — giữ tiếng gốc")
+            return finals
+        variant["stage"] = "voice"
+        source = finals[0]
+        target = source.with_name(source.stem + "_longtieng.mp4")
+        try:
+            await dub_video(settings, FFMPEG, source, lines, target, on_status=lambda text: self.log(variant, text))
+        except Exception as exc:  # noqa: BLE001 - the video itself is fine, only the voice failed
+            self.log(variant, f"Lồng tiếng lỗi, giữ video tiếng gốc: {exc}")
+            variant["voice_error"] = str(exc)[:300]
+            return finals
+        variant["video_raw"] = file_url(source)
+        variant.pop("voice_error", None)
+        self.log(variant, f"Lồng tiếng xong ({settings.get('voice_id') or 'giọng mặc định'})")
+        return [target, *finals[1:]]
 
     async def _produce_video_dola(self, variant: dict[str, Any], product: dict[str, Any], sources: list[Path],
                                   vdir: Path, from_product: bool) -> list[Path]:
@@ -993,7 +1036,7 @@ class TaskManager:
         if found is None:
             raise KeyError(variant_id)
         product, variant = found
-        if variant["stage"] in ("images", "video", "queued"):
+        if variant["stage"] in ("images", "video", "voice", "queued"):
             raise RuntimeError("Video này đang được tạo, chờ xong rồi tải storyboard mới")
         try:
             with Image.open(io.BytesIO(data)) as image:
@@ -1220,7 +1263,7 @@ class TaskManager:
         new_variant = {
             **{k: variant.get(k) for k in ("index", "title", "concept", "caption", "hashtags", "image_target",
                                            "image_prompt", "video_prompt", "dola_prompt", "script_seconds",
-                                           "storyboard_prompt", "storyboard_frames")},
+                                           "storyboard_prompt", "storyboard_frames", "voiceover")},
             "storyboard": storyboard_url,
             "id": uuid.uuid4().hex[:10],
             "engine": engine,

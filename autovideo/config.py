@@ -47,7 +47,7 @@ DEFAULTS: dict[str, Any] = {
     # Sources
     "products_dir": str(APP_ROOT / "products"),
     "muse_accounts_dir": str(MUSE_API_ROOT / ".muse-web" / "accounts"),
-    "videoscript_url": "http://localhost:3000",
+    "videoscript_url": "http://127.0.0.1:47730",
     # VideoScript script generation (/api/generate-job body)
     "vs_api_key": "",
     "vs_model": "gpt-6-luna",
@@ -100,18 +100,29 @@ DEFAULTS: dict[str, Any] = {
     # Video engine: "muse" (chat with Muse) or "dola" (dola-render-gateway, Seedance).
     # Images are always made with Muse.
     "video_engine": "muse",
-    "dola_url": "http://127.0.0.1:8000",
+    "dola_url": "http://127.0.0.1:47700",
     "dola_api_key": "",
     "dola_model": "seedance-2.0",
     "dola_duration": 0,          # 0 = shortest Dola length (10/15/30s) that fits the script
     "dola_timeout": 2400,
     "dola_max_images": 6,
+    # Voice-over: VideoScript writes the spoken lines, a VieNeu TTS server reads them over the
+    # finished video (its own sound muted, or kept quieter).
+    "voice_enabled": False,
+    "voice_url": "http://192.168.110.113:8002",
+    "voice_id": "",
+    "voice_style": "review",
+    "voice_style_custom": "",
+    "voice_temperature": 80,     # x100 (0.8)
+    "voice_speed": 100,          # % of the voice's own pace
+    "voice_volume": 100,         # %
+    "voice_original_volume": 0,  # % of the video's own sound kept under the voice (0 = muted)
 }
 
 # Shared by every user (one machine, one set of accounts and services); everything else
 # is kept per user so people do not change each other's settings.
 SYSTEM_KEYS = {"products_dir", "muse_accounts_dir", "account_max_chats", "videoscript_url",
-               "dola_url", "dola_api_key"}
+               "dola_url", "dola_api_key", "voice_url"}
 SECRET_KEYS = ("vs_api_key", "dola_api_key")
 
 
@@ -162,6 +173,10 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
     if out["dola_duration"] not in DOLA_DURATIONS:
         out["dola_duration"] = 0
     out["dola_max_images"] = max(1, min(12, out["dola_max_images"]))
+    out["voice_temperature"] = max(10, min(200, out["voice_temperature"]))
+    out["voice_speed"] = max(70, min(150, out["voice_speed"]))
+    out["voice_volume"] = max(10, min(300, out["voice_volume"]))
+    out["voice_original_volume"] = max(0, min(100, out["voice_original_volume"]))
     out["vs_max_tokens"] = max(2000, min(64000, out["vs_max_tokens"]))
     return out
 

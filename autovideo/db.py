@@ -235,7 +235,7 @@ def task_summary(run: dict[str, Any]) -> dict[str, Any]:
         "product_names": [p.get("product_name") or p["name"] for p in run.get("products", [])][:12],
         "variants": len(variants),
         "done": count("done"),
-        "running": count("images", "video"),
+        "running": count("images", "video", "voice"),
         "queued": count("queued"),
         "failed": count("failed", "stopped")
                   + sum(1 for p in run.get("products", []) if p.get("stage") == "failed" and not p.get("variants")),

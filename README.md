@@ -4,10 +4,14 @@ Dashboard tự động: **sản phẩm → kịch bản (VideoScript) → ảnh 
 
 ## Chạy
 
-1. Chạy VideoScript: `cd ..\VideoScript && node server.js` (mặc định http://localhost:3000).
-2. Đăng nhập các tài khoản Muse trong MuseAI-API (popup "Quản lý tài khoản"). Tool đọc trực tiếp
-   `..\MuseAI-API\.muse-web\accounts\` nên không cần bật MuseAI-API web khi chạy.
-3. Chạy `run.bat` rồi mở http://127.0.0.1:8790 (dùng Python trong `..\MuseAI-API\.venv`).
+- **`start-all.bat`**: khởi động lại mọi thành phần một lần (VideoScript, Dola gateway, dashboard, cloudflared)
+  rồi kiểm tra từng cổng. Tuỳ chọn: `-NoDola`, `-NoTunnel`, `-Stop`. Log ở `logs\services\`.
+- **`deploy.bat`**: public lên https://video.farmer.io.vn qua Cloudflare Tunnel `langque` (free): thêm ingress
+  vào `~\.cloudflared\config.yml`, tạo DNS, chạy `start-all`, kiểm tra URL. Chạy lại bao nhiêu lần cũng được.
+- Cổng (sửa ở `scripts\ports.ps1`): dashboard **47790**, VideoScript **47730**, Dola **47700**.
+  `start-all` tự cập nhật `videoscript_url` / `dola_url` trong `settings.json`.
+- Đăng nhập các tài khoản Muse trong MuseAI-API (popup "Quản lý tài khoản"). Tool đọc trực tiếp
+  `..\MuseAI-API\.muse-web\accounts\` nên không cần bật MuseAI-API web khi chạy.
 
 ## Quy trình mỗi sản phẩm
 
@@ -84,8 +88,8 @@ Sao lưu: tắt server rồi chép `autovideo.db` (kèm `autovideo.db-wal` nếu
   (mật khẩu mặc định nằm trong mã nguồn). Có thể đặt sẵn mật khẩu khởi tạo khác bằng biến môi
   trường `AUTOVIDEO_ADMIN_PASSWORD` trước lần chạy đầu.
 - Sai mật khẩu 10 lần trong 15 phút từ cùng một IP sẽ bị khoá 15 phút.
-- Public qua Cloudflare: `cloudflared tunnel --url http://127.0.0.1:8790`. Chỉ public cổng 8790,
-  **không** public VideoScript (3000) hay MuseAI-API (8787).
+- Public qua Cloudflare: `deploy.bat` (https://video.farmer.io.vn). Chỉ public cổng 47790,
+  **không** public VideoScript (47730) hay Dola (47700).
 - Quên mật khẩu (không xoá database!):
   `..\MuseAI-API\.venv\Scripts\python.exe -m autovideo.reset_password admin "MatKhauMoi123"`.
   Lệnh này cũng dùng để thêm tài khoản cho người khác (`... reset_password ten_nguoi_dung "MatKhau"`).
